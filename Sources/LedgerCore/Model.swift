@@ -1,0 +1,194 @@
+import Foundation
+
+public enum CategoryKind: String, Sendable, CaseIterable {
+    case income
+    case expense
+}
+
+public enum EntryKind: String, Sendable, CaseIterable {
+    case income
+    case expense
+    case transfer
+    case adjustment
+}
+
+/// Why a balance adjustment exists.
+public enum AdjustmentOrigin: String, Sendable {
+    case manual
+    case funding
+    case snapshot
+}
+
+public struct Account: Sendable, Hashable, Identifiable {
+    public var id: UUID
+    public var name: String
+    public var currency: String
+    public var icon: String
+    public var color: String
+    public var position: Int
+    /// The starred account, which a new entry preselects.
+    public var isDefault: Bool
+    public var isArchived: Bool
+    /// Set for good by the account's first opening or posting. The currency can change only
+    /// while this is false, even after every entry on the account is deleted or moved.
+    public var isCurrencyLocked: Bool
+    public var revision: Int
+
+    public init(
+        id: UUID, name: String, currency: String, icon: String, color: String,
+        position: Int, isDefault: Bool = false, isArchived: Bool = false,
+        isCurrencyLocked: Bool = false, revision: Int = 1
+    ) {
+        self.id = id
+        self.name = name
+        self.currency = currency
+        self.icon = icon
+        self.color = color
+        self.position = position
+        self.isDefault = isDefault
+        self.isArchived = isArchived
+        self.isCurrencyLocked = isCurrencyLocked
+        self.revision = revision
+    }
+}
+
+public struct Category: Sendable, Hashable, Identifiable {
+    public var id: UUID
+    public var kind: CategoryKind
+    /// Nil for a top-level category. A subcategory's parent is always top-level.
+    public var parentID: UUID?
+    public var name: String
+    public var icon: String
+    public var color: String
+    public var position: Int
+    public var isArchived: Bool
+    public var revision: Int
+
+    public init(
+        id: UUID, kind: CategoryKind, parentID: UUID? = nil, name: String, icon: String,
+        color: String, position: Int, isArchived: Bool = false, revision: Int = 1
+    ) {
+        self.id = id
+        self.kind = kind
+        self.parentID = parentID
+        self.name = name
+        self.icon = icon
+        self.color = color
+        self.position = position
+        self.isArchived = isArchived
+        self.revision = revision
+    }
+}
+
+/// A signed movement on one account in that account's currency.
+public struct Posting: Sendable, Hashable {
+    public var accountID: UUID
+    public var amount: Amount
+
+    public init(accountID: UUID, amount: Amount) {
+        self.accountID = accountID
+        self.amount = amount
+    }
+}
+
+public struct Entry: Sendable, Hashable, Identifiable {
+    public var id: UUID
+    public var day: LedgerDay
+    /// Position within the day. History shows higher values first.
+    public var sequence: Int
+    public var kind: EntryKind
+    /// One posting, or two for a transfer with the source first.
+    public var postings: [Posting]
+    public var categoryID: UUID?
+    /// The category-side magnitude and currency recorded by an import.
+    public var categoryAmount: Money?
+    /// The signed contribution to all-accounts flows in the reporting currency. Zero for a transfer.
+    public var reportingAmount: Amount
+    public var note: String
+    public var tags: String
+    public var origin: AdjustmentOrigin?
+    public var receiptID: UUID?
+    public var sourceOrdinal: Int?
+    public var revision: Int
+
+    public init(
+        id: UUID, day: LedgerDay, sequence: Int, kind: EntryKind, postings: [Posting],
+        categoryID: UUID? = nil, categoryAmount: Money? = nil, reportingAmount: Amount,
+        note: String = "", tags: String = "", origin: AdjustmentOrigin? = nil,
+        receiptID: UUID? = nil, sourceOrdinal: Int? = nil, revision: Int = 1
+    ) {
+        self.id = id
+        self.day = day
+        self.sequence = sequence
+        self.kind = kind
+        self.postings = postings
+        self.categoryID = categoryID
+        self.categoryAmount = categoryAmount
+        self.reportingAmount = reportingAmount
+        self.note = note
+        self.tags = tags
+        self.origin = origin
+        self.receiptID = receiptID
+        self.sourceOrdinal = sourceOrdinal
+        self.revision = revision
+    }
+
+    /// The account an income, expense, or adjustment touches, or a transfer's source.
+    public var accountID: UUID { postings[0].accountID }
+
+    /// A transfer's destination posting.
+    public var counterPosting: Posting? { postings.count > 1 ? postings[1] : nil }
+
+    /// The signed native movement on one account, or nil when the entry does not touch it.
+    public func movement(on accountID: UUID) -> Amount? {
+        var total: Amount?
+        for posting in postings where posting.accountID == accountID {
+            total = (total ?? .zero) + posting.amount
+        }
+        return total
+    }
+}
+
+/// Reporting-currency units per one unit of `currency`, effective from `day`.
+public struct Rate: Sendable, Hashable {
+    public var currency: String
+    public var day: LedgerDay
+    public var value: Amount
+
+    public init(currency: String, day: LedgerDay, value: Amount) {
+        self.currency = currency
+        self.day = day
+        self.value = value
+    }
+}
+
+/// The all-accounts balance before the first recorded movement, in the reporting currency.
+public struct ReportingOpening: Sendable, Hashable {
+    public var id: UUID
+    public var currency: String
+    public var amount: Amount
+    public var cutoffDay: LedgerDay
+    /// The combined value of the closing balances on the cutoff day.
+    public var cutoffValue: Amount
+    /// `rates` when the cutoff value came from valued balances, `total` when it was supplied.
+    public var method: String
+
+    public init(
+        id: UUID, currency: String, amount: Amount, cutoffDay: LedgerDay,
+        cutoffValue: Amount, method: String
+    ) {
+        self.id = id
+        self.currency = currency
+        self.amount = amount
+        self.cutoffDay = cutoffDay
+        self.cutoffValue = cutoffValue
+        self.method = method
+    }
+}
+
+public enum CurrencyCode {
+    /// Three to six uppercase ASCII letters, which covers ISO codes and common tickers.
+    public static func isValid(_ code: String) -> Bool {
+        (3...6).contains(code.utf8.count) && code.utf8.allSatisfy { $0 >= 0x41 && $0 <= 0x5A }
+    }
+}
