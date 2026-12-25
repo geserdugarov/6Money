@@ -1,0 +1,6 @@
+#!/bin/sh
+# Builds the package and runs its tests. Run this for every change.
+set -eu
+cd "$(dirname "$0")/.."
+swift build
+swift test
