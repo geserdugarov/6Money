@@ -33,6 +33,8 @@ public struct PreferenceChange: Sendable, Equatable {
     }
 }
 
+/// The SQLite ledger. Every change goes through `apply`, which commits the data together with
+/// its revision or deletion marker and then publishes the new `snapshot`.
 public final class LedgerStore {
     private let database: SQLiteDatabase
 
@@ -52,6 +54,72 @@ public final class LedgerStore {
     /// the new ledger to look at.
     public func refresh() throws {
         snapshot = try LedgerStore.read(database)
+    }
+
+    /// Commits one command. Returns the ID of the record it created, if any.
+    @discardableResult
+    public func apply(_ command: LedgerCommand) throws -> UUID? {
+        let (created, next) = try database.transaction { () throws -> (UUID?, LedgerSnapshot) in
+            // The write lock is held from here to the commit. Another connection may have
+            // committed since this store last looked, so the command is checked and its
+            // balance differences are worked out against what the file holds now.
+            let current = try currentSnapshot(for: command)
+            try database.run("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'change_seq'")
+            let change = try changeSequence()
+            let created = try perform(command, on: current, change: change)
+            // Reading the result back before the commit proves the ledger still loads.
+            // A failure here rolls the whole command back.
+            return (created, try LedgerStore.load(database))
+        }
+        snapshot = next
+        return created
+    }
+
+    /// The cached snapshot while it still matches the file, or a fresh one. Call it inside
+    /// a transaction.
+    ///
+    /// Later commands by another connection are picked up here: the IDs a caller holds still
+    /// name the same records, or records that are gone. A reset is different. It starts a new
+    /// ledger, and importing the same file into it gives new records the IDs of the old ones.
+    /// A command written against the old ledger could then change the new one, so it is
+    /// refused until the caller has refreshed.
+    private func currentSnapshot(for command: LedgerCommand) throws -> LedgerSnapshot {
+        let ledgerID = try database.query("SELECT value FROM meta WHERE key = 'ledger_id'") { $0.string(0) }.first
+        guard ledgerID == snapshot.ledgerID.sqlText else { throw LedgerError.ledgerReplaced }
+        if try changeSequence() == snapshot.changeSequence {
+            return snapshot
+        }
+        let current = try LedgerStore.load(database)
+        try checkCurrencies(of: command, against: current)
+        return current
+    }
+
+    /// Amounts in these commands use the currencies the caller saw in the published
+    /// snapshot. A new balance or rate can be used when resolving a draft, but a change
+    /// of unit requires the caller to refresh and enter the amount again.
+    private func checkCurrencies(of command: LedgerCommand, against current: LedgerSnapshot) throws {
+        func checkAccount(_ id: UUID) throws {
+            guard snapshot.account(id)?.currency == current.account(id)?.currency else {
+                throw LedgerError.currencyChanged
+            }
+        }
+        switch command {
+        case .setRate:
+            break
+        case .setBalance(let accountID, _, _, _):
+            try checkAccount(accountID)
+        case .recordEntry(let draft), .updateEntry(_, let draft, _):
+            try checkAccount(draft.accountID)
+            if draft.kind == .transfer {
+                if let id = draft.counterAccountID { try checkAccount(id) }
+                return // Neither leg is valued in the reporting currency.
+            }
+        default:
+            return
+        }
+        guard snapshot.reportingCurrency == current.reportingCurrency else {
+            throw LedgerError.currencyChanged
+        }
     }
 
     /// Preferences written or changed after a change sequence. The default currency is the
@@ -74,6 +142,24 @@ public final class LedgerStore {
         try database.readTransaction {
             let ledgerID = try database.query("SELECT value FROM meta WHERE key = 'ledger_id'") { $0.string(0) }.first
             return try ledgerID == snapshot.ledgerID.sqlText && changeSequence() == snapshot.changeSequence
+        }
+    }
+
+    /// Writes a consistent copy of the ledger file to `path`, which must not exist yet.
+    ///
+    /// The copy is taken from the file, not from the published snapshot. When another writer
+    /// has reset the ledger since this store last read it, the file holds a ledger its caller
+    /// has never shown. That copy is removed again and the call fails with
+    /// `LedgerError.ledgerReplaced`, as a command would.
+    public func exportCopy(to path: String) throws {
+        try database.run("VACUUM INTO ?", [.text(path)])
+        do {
+            let copy = try SQLiteDatabase(path: path)
+            let ledgerID = try copy.query("SELECT value FROM meta WHERE key = 'ledger_id'") { $0.string(0) }.first
+            guard ledgerID == snapshot.ledgerID.sqlText else { throw LedgerError.ledgerReplaced }
+        } catch {
+            try? FileManager.default.removeItem(atPath: path)
+            throw error
         }
     }
 
@@ -118,6 +204,398 @@ public final class LedgerStore {
                 value: try LedgerStore.amount(row.string(2))
             )
         }
+    }
+
+    // MARK: - Commands
+
+    private func perform(_ command: LedgerCommand, on snapshot: LedgerSnapshot, change: Int) throws -> UUID? {
+        switch command {
+        case .createAccount(let draft):
+            let draft = try validated(draft)
+            let account = Account(
+                id: UUID(), name: draft.name, currency: draft.currency, icon: draft.icon,
+                color: draft.color, position: (snapshot.accounts.map(\.position).max() ?? -1) + 1,
+                isDefault: snapshot.defaultAccount == nil
+            )
+            try insert(account, change)
+            return account.id
+
+        case .updateAccount(let id, let draft):
+            guard let existing = snapshot.account(id) else { throw LedgerError.unknownAccount }
+            let draft = try validated(draft, keeping: existing.name)
+            if draft.currency != existing.currency, existing.isCurrencyLocked {
+                throw LedgerError.currencyLocked
+            }
+            try database.run(
+                """
+                UPDATE account SET name = ?, currency = ?, icon = ?, color = ?,
+                    revision = revision + 1, change_seq = ? WHERE id = ?
+                """,
+                [.text(draft.name), .text(draft.currency), .text(draft.icon), .text(draft.color),
+                 .integer(change), .text(id.sqlText)]
+            )
+            return nil
+
+        case .setDefaultAccount(let id):
+            guard let account = snapshot.account(id) else { throw LedgerError.unknownAccount }
+            guard !account.isArchived else { throw LedgerError.accountArchived }
+            try database.run(
+                "UPDATE account SET is_default = 0, revision = revision + 1, change_seq = ? WHERE is_default = 1 AND id <> ?",
+                [.integer(change), .text(id.sqlText)]
+            )
+            try database.run(
+                "UPDATE account SET is_default = 1, revision = revision + 1, change_seq = ? WHERE is_default = 0 AND id = ?",
+                [.integer(change), .text(id.sqlText)]
+            )
+            return nil
+
+        case .setAccountArchived(let id, let archived):
+            guard snapshot.account(id) != nil else { throw LedgerError.unknownAccount }
+            try database.run(
+                """
+                UPDATE account SET archived = ?, is_default = CASE WHEN ? = 1 THEN 0 ELSE is_default END,
+                    revision = revision + 1, change_seq = ? WHERE id = ?
+                """,
+                [.flag(archived), .flag(archived), .integer(change), .text(id.sqlText)]
+            )
+            return nil
+
+        case .createCategory(let draft):
+            let name = try validatedName(draft.name)
+            if let parentID = draft.parentID {
+                guard let parent = snapshot.category(parentID) else { throw LedgerError.unknownCategory }
+                guard parent.parentID == nil else { throw LedgerError.subcategoryNeedsTopLevelParent }
+                guard parent.kind == draft.kind else { throw LedgerError.categoryKindMismatch }
+            }
+            let category = Category(
+                id: UUID(), kind: draft.kind, parentID: draft.parentID, name: name, icon: draft.icon,
+                color: draft.color, position: (snapshot.categories.map(\.position).max() ?? -1) + 1
+            )
+            try insert(category, change)
+            return category.id
+
+        case .updateCategory(let id, let draft):
+            guard let existing = snapshot.category(id) else { throw LedgerError.unknownCategory }
+            let name = try validatedName(draft.name, keeping: existing.name)
+            try database.run(
+                """
+                UPDATE category SET name = ?, icon = ?, color = ?,
+                    revision = revision + 1, change_seq = ? WHERE id = ?
+                """,
+                [.text(name), .text(draft.icon), .text(draft.color), .integer(change), .text(id.sqlText)]
+            )
+            return nil
+
+        case .setCategoryArchived(let id, let archived):
+            guard snapshot.category(id) != nil else { throw LedgerError.unknownCategory }
+            try database.run(
+                "UPDATE category SET archived = ?, revision = revision + 1, change_seq = ? WHERE id = ?",
+                [.flag(archived), .integer(change), .text(id.sqlText)]
+            )
+            return nil
+
+        case .recordEntry(let draft):
+            // An adjustment is the difference the balance action works out. A typed one would
+            // be an amount no balance was compared with, and would pass the input bounds by.
+            guard draft.kind != .adjustment else { throw LedgerError.adjustmentIsFixed }
+            return try record(draft, on: snapshot, change: change)
+
+        case .updateEntry(let id, let draft, let revision):
+            guard let existing = snapshot.entry(id) else { throw LedgerError.unknownEntry }
+            // The draft was started from one revision of the entry and repeats what it held
+            // then. If the entry was saved again since, by another connection or behind an
+            // open editor, the draft is refused before anything of the newer entry is replaced.
+            guard (revision ?? self.snapshot.entry(id)?.revision) == existing.revision else {
+                throw LedgerError.entryChanged
+            }
+            let resolved = try snapshot.resolve(draft, replacing: existing)
+            let sequence = resolved.day == existing.day ? existing.sequence : try nextSequence(on: resolved.day)
+            try database.run(
+                """
+                UPDATE entry SET day = ?, seq = ?, kind = ?, category_id = ?, category_amount = ?,
+                    category_currency = ?, reporting_amount = ?, note = ?, origin = ?,
+                    revision = revision + 1, change_seq = ? WHERE id = ?
+                """,
+                [.text(resolved.day.iso), .integer(sequence), .text(resolved.kind.rawValue),
+                 .optional(resolved.categoryID?.sqlText), .optional(resolved.categoryAmount?.amount.text),
+                 .optional(resolved.categoryAmount?.currency), .text(resolved.reportingAmount.text),
+                 .text(resolved.note), .optional(resolved.origin?.rawValue), .integer(change),
+                 .text(id.sqlText)]
+            )
+            try database.run("DELETE FROM posting WHERE entry_id = ?", [.text(id.sqlText)])
+            try insert(resolved.postings, entryID: id, change)
+            return nil
+
+        case .deleteEntry(let id):
+            guard snapshot.entry(id) != nil else { throw LedgerError.unknownEntry }
+            try database.run("DELETE FROM entry WHERE id = ?", [.text(id.sqlText)])
+            try database.run(
+                "INSERT OR REPLACE INTO tombstone (record_type, record_id, change_seq) VALUES ('entry', ?, ?)",
+                [.text(id.sqlText), .integer(change)]
+            )
+            // The receipt row records the deletion under this change, beside the tombstone.
+            try database.run(
+                "UPDATE receipt_row SET outcome = ?, revision = revision + 1, change_seq = ? WHERE entry_id = ?",
+                [.text(ReceiptRow.Outcome.deleted.rawValue), .integer(change), .text(id.sqlText)]
+            )
+            return nil
+
+        case .setBalance(let accountID, let target, let day, let note):
+            guard let account = snapshot.account(accountID) else { throw LedgerError.unknownAccount }
+            guard !account.isArchived else { throw LedgerError.accountArchived }
+            // The typed balance is the input. The difference is derived, and two balances
+            // within the bounds can be further apart than one typed amount may be long.
+            guard target.isWithinInputBounds else { throw LedgerError.amountOutOfBounds }
+            let difference = target - snapshot.balance(of: accountID, through: day)
+            guard !difference.isZero else { throw LedgerError.nothingToAdjust }
+            let draft = EntryDraft(
+                kind: .adjustment, day: day, accountID: accountID, amount: difference, note: note,
+                origin: .manual
+            )
+            return try record(draft, on: snapshot, change: change)
+
+        case .setRate(let currency, let day, let value):
+            guard CurrencyCode.isValid(currency), currency != snapshot.reportingCurrency else {
+                throw LedgerError.invalidCurrency(currency)
+            }
+            guard value.isPositive else { throw LedgerError.rateNotPositive }
+            guard value.isWithinInputBounds else { throw LedgerError.amountOutOfBounds }
+            try insert(Rate(currency: currency, day: day, value: value), target: snapshot.reportingCurrency, change)
+            return nil
+
+        case .setReportingCurrency(let currency):
+            guard CurrencyCode.isValid(currency) else { throw LedgerError.invalidCurrency(currency) }
+            guard snapshot.hasNoMovements else { throw LedgerError.ledgerNotEmpty }
+            // Rates name their target currency, so quotes entered in the old reporting
+            // currency stay stored under it and are not read in the new one.
+            try setReportingCurrency(currency, change)
+            return nil
+
+        case .importBatch(let batch):
+            guard snapshot.acceptsImport else { throw LedgerError.ledgerNotEmpty }
+            try batch.validate()
+            try commit(batch, change)
+            return batch.receiptID
+
+        case .deleteAllData:
+            try database.execute(
+                """
+                DELETE FROM posting;
+                DELETE FROM entry;
+                DELETE FROM opening;
+                DELETE FROM reporting_opening;
+                DELETE FROM receipt_row;
+                DELETE FROM receipt_closing;
+                DELETE FROM receipt_rate;
+                DELETE FROM receipt;
+                DELETE FROM category WHERE parent_id IS NOT NULL;
+                DELETE FROM category;
+                DELETE FROM account;
+                DELETE FROM rate;
+                DELETE FROM tombstone;
+                UPDATE meta SET value = '0' WHERE key = 'change_seq';
+                UPDATE meta SET revision = 1, change_seq = 0;
+                """
+            )
+            try database.run("UPDATE meta SET value = ? WHERE key = 'ledger_id'", [.text(UUID().sqlText)])
+            return nil
+        }
+    }
+
+    private func record(_ draft: EntryDraft, on snapshot: LedgerSnapshot, change: Int) throws -> UUID {
+        let resolved = try snapshot.resolve(draft)
+        let entry = Entry(
+            id: UUID(), day: resolved.day, sequence: try nextSequence(on: resolved.day),
+            kind: resolved.kind, postings: resolved.postings, categoryID: resolved.categoryID,
+            categoryAmount: resolved.categoryAmount, reportingAmount: resolved.reportingAmount,
+            note: resolved.note, origin: resolved.origin
+        )
+        try insert(entry, change)
+        return entry.id
+    }
+
+    private func commit(_ batch: ImportBatch, _ change: Int) throws {
+        let receipt = batch.receiptID.sqlText
+        try setReportingCurrency(batch.reportingCurrency, change)
+        try database.run(
+            "INSERT INTO receipt (id, file_digest, cutoff_day, reporting_currency, change_seq) VALUES (?, ?, ?, ?, ?)",
+            [.text(receipt), .text(batch.fileDigest), .text(batch.cutoffDay.iso),
+             .text(batch.reportingCurrency), .integer(change)]
+        )
+        // An opening or a posting locks its account's currency. Imported accounts start locked.
+        var locked = Set(batch.openings.map(\.accountID))
+        for entry in batch.entries {
+            locked.formUnion(entry.postings.map(\.accountID))
+        }
+        for var account in batch.accounts {
+            account.isCurrencyLocked = account.isCurrencyLocked || locked.contains(account.id)
+            try insert(account, change)
+        }
+        for category in batch.categories {
+            try insert(category, change)
+        }
+        for entry in batch.entries {
+            try insert(entry, change)
+        }
+        for opening in batch.openings {
+            try database.run(
+                "INSERT INTO opening (id, account_id, amount, receipt_id, change_seq) VALUES (?, ?, ?, ?, ?)",
+                [.text(opening.id.sqlText), .text(opening.accountID.sqlText), .text(opening.amount.text),
+                 .text(receipt), .integer(change)]
+            )
+        }
+        if let opening = batch.reportingOpening {
+            try database.run(
+                """
+                INSERT INTO reporting_opening
+                    (id, currency, amount, cutoff_day, cutoff_value, method, receipt_id, change_seq)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [.text(opening.id.sqlText), .text(opening.currency), .text(opening.amount.text),
+                 .text(opening.cutoffDay.iso), .text(opening.cutoffValue.text), .text(opening.method),
+                 .text(receipt), .integer(change)]
+            )
+        }
+        for rate in batch.rates {
+            // The active quote can be edited later. The receipt's copy is the evidence of what
+            // valued this import and is never updated.
+            try insert(rate, target: batch.reportingCurrency, change)
+            try database.run(
+                "INSERT INTO receipt_rate (receipt_id, currency, target, day, value) VALUES (?, ?, ?, ?, ?)",
+                [.text(receipt), .text(rate.currency), .text(batch.reportingCurrency), .text(rate.day.iso),
+                 .text(rate.value.text)]
+            )
+        }
+        for row in batch.rows {
+            let source = String(decoding: try JSONEncoder().encode(row.source), as: UTF8.self)
+            try database.run(
+                """
+                INSERT INTO receipt_row
+                    (receipt_id, ordinal, id, fingerprint, outcome, entry_id, source, error, change_seq)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [.text(receipt), .integer(row.ordinal), .text(row.id.sqlText), .optional(row.fingerprint),
+                 .text(row.outcome.rawValue), .optional(row.entryID?.sqlText), .text(source),
+                 .optional(row.error), .integer(change)]
+            )
+        }
+        for closing in batch.closings {
+            try database.run(
+                """
+                INSERT INTO receipt_closing (receipt_id, ordinal, name, balance, currency, account_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [.text(receipt), .integer(closing.ordinal), .text(closing.name), .text(closing.balance.text),
+                 .text(closing.currency), .text(closing.accountID.sqlText)]
+            )
+        }
+    }
+
+    // MARK: - Rows
+
+    private func insert(_ account: Account, _ change: Int) throws {
+        try database.run(
+            """
+            INSERT INTO account
+                (id, name, currency, icon, color, position, is_default, archived, currency_locked, revision, change_seq)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [.text(account.id.sqlText), .text(account.name), .text(account.currency), .text(account.icon),
+             .text(account.color), .integer(account.position), .flag(account.isDefault),
+             .flag(account.isArchived), .flag(account.isCurrencyLocked), .integer(account.revision),
+             .integer(change)]
+        )
+    }
+
+    private func insert(_ category: LedgerCore.Category, _ change: Int) throws {
+        try database.run(
+            """
+            INSERT INTO category (id, kind, parent_id, name, icon, color, position, archived, revision, change_seq)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [.text(category.id.sqlText), .text(category.kind.rawValue), .optional(category.parentID?.sqlText),
+             .text(category.name), .text(category.icon), .text(category.color), .integer(category.position),
+             .flag(category.isArchived), .integer(category.revision), .integer(change)]
+        )
+    }
+
+    private func insert(_ entry: Entry, _ change: Int) throws {
+        try database.run(
+            """
+            INSERT INTO entry (id, day, seq, kind, category_id, category_amount, category_currency,
+                reporting_amount, note, tags, origin, receipt_id, source_ordinal, revision, change_seq)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [.text(entry.id.sqlText), .text(entry.day.iso), .integer(entry.sequence), .text(entry.kind.rawValue),
+             .optional(entry.categoryID?.sqlText), .optional(entry.categoryAmount?.amount.text),
+             .optional(entry.categoryAmount?.currency), .text(entry.reportingAmount.text), .text(entry.note),
+             .text(entry.tags), .optional(entry.origin?.rawValue), .optional(entry.receiptID?.sqlText),
+             .optional(entry.sourceOrdinal), .integer(entry.revision), .integer(change)]
+        )
+        try insert(entry.postings, entryID: entry.id, change)
+    }
+
+    /// Saves an entry's postings. An account's first posting locks its currency for good, in
+    /// the same transaction, so the lock outlives the entry that set it.
+    private func insert(_ postings: [Posting], entryID: UUID, _ change: Int) throws {
+        for (leg, posting) in postings.enumerated() {
+            try database.run(
+                "INSERT INTO posting (entry_id, leg, account_id, amount) VALUES (?, ?, ?, ?)",
+                [.text(entryID.sqlText), .integer(leg), .text(posting.accountID.sqlText), .text(posting.amount.text)]
+            )
+            try database.run(
+                """
+                UPDATE account SET currency_locked = 1, revision = revision + 1, change_seq = ?
+                WHERE id = ? AND currency_locked = 0
+                """,
+                [.integer(change), .text(posting.accountID.sqlText)]
+            )
+        }
+    }
+
+    /// Saves the active quote for a currency pair and day, replacing an earlier one.
+    private func insert(_ rate: Rate, target: String, _ change: Int) throws {
+        try database.run(
+            """
+            INSERT INTO rate (currency, target, day, value, change_seq) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (currency, target, day) DO UPDATE SET
+                value = excluded.value, revision = revision + 1, change_seq = excluded.change_seq
+            """,
+            [.text(rate.currency), .text(target), .text(rate.day.iso), .text(rate.value.text), .integer(change)]
+        )
+    }
+
+    /// Saves the default currency under this change when it differs from the stored one, so a
+    /// scan for changed records finds it like any other.
+    private func setReportingCurrency(_ currency: String, _ change: Int) throws {
+        try database.run(
+            """
+            UPDATE meta SET value = ?, revision = revision + 1, change_seq = ?
+            WHERE key = 'reporting_currency' AND value <> ?
+            """,
+            [.text(currency), .integer(change), .text(currency)]
+        )
+    }
+
+    private func nextSequence(on day: LedgerDay) throws -> Int {
+        try database.scalarInt("SELECT COALESCE(MAX(seq), -1) + 1 FROM entry WHERE day = ?", [.text(day.iso)])
+    }
+
+    private func validated(_ draft: AccountDraft, keeping stored: String? = nil) throws -> AccountDraft {
+        var draft = draft
+        draft.name = try validatedName(draft.name, keeping: stored)
+        guard CurrencyCode.isValid(draft.currency) else { throw LedgerError.invalidCurrency(draft.currency) }
+        return draft
+    }
+
+    /// A typed name without the space around it. An edit that repeats the `stored` name keeps
+    /// it as it is. An import tells names apart that differ only in that space, and a change
+    /// of icon or color must not rename one of them into the other.
+    private func validatedName(_ name: String, keeping stored: String? = nil) throws -> String {
+        if let stored, name == stored { return stored }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw LedgerError.emptyName }
+        return trimmed
     }
 
     // MARK: - Loading
