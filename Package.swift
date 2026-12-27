@@ -7,15 +7,21 @@ let package = Package(
     products: [
         .library(name: "LedgerCore", targets: ["LedgerCore"]),
         .library(name: "LedgerStore", targets: ["LedgerStore"]),
+        .library(name: "LedgerPresentation", targets: ["LedgerPresentation"]),
     ],
     targets: [
         .systemLibrary(name: "CSQLite", providers: [.apt(["libsqlite3-dev"])]),
         .target(name: "LedgerCore"),
         .target(name: "LedgerStore", dependencies: ["LedgerCore", "CSQLite"]),
+        .target(name: "LedgerPresentation", dependencies: ["LedgerCore"]),
         .testTarget(name: "LedgerCoreTests", dependencies: ["LedgerCore"]),
         .testTarget(
             name: "LedgerStoreTests",
             dependencies: ["LedgerStore", "LedgerCore"]
+        ),
+        .testTarget(
+            name: "LedgerPresentationTests",
+            dependencies: ["LedgerPresentation", "LedgerCore"]
         ),
     ]
 )

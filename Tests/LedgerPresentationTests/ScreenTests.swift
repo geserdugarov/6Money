@@ -1,0 +1,606 @@
+import Foundation
+import LedgerCore
+import Testing
+@testable import LedgerPresentation
+
+/// A small fictional ledger valued in USD: one USD account, one EUR account, and four entries.
+struct Sample {
+    let envelope = Account(
+        id: UUID(), name: "Envelope", currency: "USD", icon: "banknote", color: "green", position: 0,
+        isDefault: true
+    )
+    let pocket = Account(id: UUID(), name: "Pocket", currency: "EUR", icon: "wallet.bifold", color: "blue", position: 1)
+    let closed = Account(
+        id: UUID(), name: "Old jar", currency: "USD", icon: "bag", color: "gray", position: 2, isArchived: true
+    )
+    let books = LedgerCore.Category(id: UUID(), kind: .expense, name: "Books", icon: "book", color: "sky", position: 0)
+    let travel = LedgerCore.Category(id: UUID(), kind: .expense, name: "Travel", icon: "airplane", color: "teal", position: 2)
+    let pay = LedgerCore.Category(id: UUID(), kind: .income, name: "Pay", icon: "banknote", color: "mint", position: 3)
+    let today = day("2024-03-02")
+    let settings = PeriodSettings()
+
+    var print: LedgerCore.Category {
+        LedgerCore.Category(id: printID, kind: .expense, parentID: books.id, name: "Print", icon: "book", color: "sky", position: 1)
+    }
+
+    private let printID = UUID()
+
+    var snapshot: LedgerSnapshot {
+        let entries = [
+            Entry(
+                id: UUID(), day: day("2024-03-02"), sequence: 1, kind: .transfer,
+                postings: [Posting(accountID: envelope.id, amount: amount("-10")), Posting(accountID: pocket.id, amount: amount("8"))],
+                reportingAmount: .zero
+            ),
+            Entry(
+                id: UUID(), day: day("2024-03-02"), sequence: 0, kind: .expense,
+                postings: [Posting(accountID: pocket.id, amount: amount("-3"))], categoryID: printID,
+                reportingAmount: amount("-4.5"), note: "Paperback"
+            ),
+            Entry(
+                id: UUID(), day: day("2024-03-01"), sequence: 1, kind: .adjustment,
+                postings: [Posting(accountID: envelope.id, amount: amount("-0.25"))],
+                reportingAmount: amount("-0.25"), origin: .manual
+            ),
+            Entry(
+                id: UUID(), day: day("2024-03-01"), sequence: 0, kind: .income,
+                postings: [Posting(accountID: envelope.id, amount: amount("1250"))], categoryID: pay.id,
+                reportingAmount: amount("1250")
+            ),
+        ]
+        return LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [envelope, pocket, closed],
+            categories: [books, print, travel, pay], entries: entries,
+            openings: [pocket.id: amount("4"), closed.id: amount("99")],
+            reportingOpening: ReportingOpening(
+                id: UUID(), currency: "USD", amount: amount("5"), cutoffDay: day("2024-02-29"),
+                cutoffValue: amount("5"), method: "rates"
+            ),
+            rates: [Rate(currency: "EUR", day: day("2024-02-29"), value: amount("1.25"))]
+        )
+    }
+}
+
+private let thin = AmountFormat.groupSeparator
+private let gap = "\u{00A0}"
+
+@Suite struct ScreenTests {
+    private let sample = Sample()
+
+    @Test func accountsListBalancesAndTheirValue() {
+        let snapshot = sample.snapshot
+        let screen = AccountsScreen(snapshot: snapshot)
+        #expect(screen.rows.map(\.name) == ["Envelope", "Pocket"])
+        #expect(screen.rows.map(\.balance) == ["1\(thin)239,75\(gap)$", "9\(gap)€"])
+        #expect(screen.rows.map(\.isDefault) == [true, false])
+        #expect(screen.archived.map(\.name) == ["Old jar"])
+        // 1239.75 USD plus 9 EUR at 1.25. The archived account does not count.
+        #expect(screen.subtotal == "1\(thin)251\(gap)$")
+
+        let header = HeaderModel(snapshot: snapshot, scope: .all)
+        #expect(header.title == "All accounts")
+        #expect(header.total == "1\(thin)251\(gap)$")
+        let scoped = HeaderModel(snapshot: snapshot, scope: .account(sample.pocket.id))
+        #expect(scoped.title == "Pocket")
+        #expect(scoped.total == "9\(gap)€")
+    }
+
+    @Test func accountsUseTodaysPostingsAndRatesWhileReportsKeepTheirPeriod() {
+        let today = sample.today
+        let tomorrow = today.adding(days: 1)
+        let account = sample.pocket
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [account], categories: [sample.pay],
+            entries: [tomorrow, today].map { day in
+                Entry(
+                    id: UUID(), day: day, sequence: 0, kind: .income,
+                    postings: [Posting(accountID: account.id, amount: Amount(90))], categoryID: sample.pay.id,
+                    reportingAmount: Amount(180)
+                )
+            },
+            rates: [Rate(currency: "EUR", day: today, value: Amount(2)),
+                    Rate(currency: "EUR", day: tomorrow, value: Amount(3))]
+        )
+        let screen = AccountsScreen(snapshot: snapshot, today: today)
+        #expect(screen.rows.first?.balance == "90\(gap)€")
+        #expect(screen.subtotal == "180\(gap)$")
+        #expect(HeaderModel(snapshot: snapshot, scope: .all, today: today).total == screen.subtotal)
+        #expect(HeaderModel(snapshot: snapshot, scope: .account(account.id), today: today).total == screen.rows.first?.balance)
+        #expect(AccountsScreen(snapshot: snapshot, today: tomorrow).subtotal == "540\(gap)$")
+        #expect(snapshot.summary(of: .allTime, scope: .account(account.id), settings: sample.settings).ending == Amount(180))
+    }
+
+    /// A balance and a rate with 19 fraction digits each are valued exactly, and the header
+    /// still adds the other accounts to that value.
+    @Test func headerTotalsALongValuation() {
+        let long = amount("1.0000000000000000001")
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [sample.envelope, sample.pocket],
+            openings: [sample.envelope.id: amount("10"), sample.pocket.id: long],
+            rates: [Rate(currency: "EUR", day: day("2024-02-29"), value: long)]
+        )
+        #expect(snapshot.holdings().total.text == "11.00000000000000000020000000000000000001")
+        #expect(HeaderModel(snapshot: snapshot, scope: .all).total == "11\(gap)$")
+        #expect(AccountsScreen(snapshot: snapshot).subtotal == "11\(gap)$")
+        #expect(AccountsScreen(snapshot: snapshot).rows.map(\.balance) == ["10\(gap)$", "1\(gap)€"])
+    }
+
+    @Test func missingRateReplacesTheTotal() {
+        let base = sample.snapshot
+        let snapshot = LedgerSnapshot(
+            ledgerID: base.ledgerID, reportingCurrency: "USD", accounts: base.accounts,
+            categories: base.categories, entries: base.entries, openings: base.openings
+        )
+        #expect(AccountsScreen(snapshot: snapshot).subtotal == nil)
+        let header = HeaderModel(snapshot: snapshot, scope: .all)
+        #expect(header.missingRates == ["EUR"])
+        #expect(header.total == "Rate needed: EUR")
+    }
+
+    /// An import dates its rates on the balance day, which a scheduled row puts in the
+    /// future. That quote was used for today's total, as if it were already in effect.
+    @Test func quoteDatedLaterLeavesTodaysTotalWithoutARate() {
+        let today = sample.today
+        let later = today.adding(days: 30)
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [sample.envelope, sample.pocket],
+            openings: [sample.envelope.id: amount("5"), sample.pocket.id: amount("10")],
+            rates: [Rate(currency: "EUR", day: later, value: amount("1.2"))]
+        )
+        let header = HeaderModel(snapshot: snapshot, scope: .all, today: today)
+        #expect(header.missingRates == ["EUR"])
+        #expect(header.total == "Rate needed: EUR")
+        #expect(AccountsScreen(snapshot: snapshot, today: today).subtotal == nil)
+        #expect(AccountsScreen(snapshot: snapshot, today: today).rows.map(\.balance) == ["5\(gap)$", "10\(gap)€"])
+        // One account in its own currency needs no rate.
+        #expect(HeaderModel(snapshot: snapshot, scope: .account(sample.pocket.id), today: today).total == "10\(gap)€")
+        // From its day on, the quote counts.
+        #expect(HeaderModel(snapshot: snapshot, scope: .all, today: later.adding(days: -1)).total == "Rate needed: EUR")
+        #expect(HeaderModel(snapshot: snapshot, scope: .all, today: later).total == "17\(gap)$")
+        #expect(AccountsScreen(snapshot: snapshot, today: later).subtotal == "17\(gap)$")
+    }
+
+    /// Settings listed and prefilled the newest quote of all, and Save wrote one for today.
+    /// With a quote dated later, the list went on showing that one whatever was saved.
+    @Test func ratesShowTheQuoteInEffectOnTheDayTheyAreSavedFor() {
+        let today = sample.today
+        let kroner = Account(id: UUID(), name: "Tin", currency: "SEK", icon: "bag", color: "red", position: 3)
+        func screen(_ rates: [Rate], day: LedgerDay = today) -> RatesScreen {
+            RatesScreen(
+                snapshot: LedgerSnapshot(
+                    ledgerID: UUID(), reportingCurrency: "USD",
+                    accounts: [sample.envelope, sample.pocket, sample.closed, kroner], rates: rates
+                ),
+                day: day
+            )
+        }
+        let later = Rate(currency: "EUR", day: day("2099-03-02"), value: amount("1.2"))
+        let waiting = screen([later])
+        #expect(waiting.reportingCurrency == "USD")
+        #expect(waiting.day == today)
+        #expect(waiting.rows.map(\.currency) == ["EUR", "SEK"])
+        #expect(waiting.rows[0] == RatesScreen.Row(
+            currency: "EUR", rate: nil, fieldText: "", upcoming: "1,2\(gap)$ from 2 March 2099"
+        ))
+        #expect(waiting.rows[1] == RatesScreen.Row(currency: "SEK", rate: nil, fieldText: "", upcoming: nil))
+
+        // A rate saved for today is the one shown and offered, and the later one is still named.
+        let saved = screen([Rate(currency: "EUR", day: today, value: amount("1.25")), later])
+        #expect(saved.row(for: "EUR") == RatesScreen.Row(
+            currency: "EUR", rate: "1,25\(gap)$", fieldText: "1,25", upcoming: "1,2\(gap)$ from 2 March 2099"
+        ))
+
+        // An earlier quote stays in effect until the next one, and on that day the list moves on.
+        let earlier = Rate(currency: "EUR", day: day("2024-02-29"), value: amount("1.1875"))
+        let nextWeek = Rate(currency: "EUR", day: today.adding(days: 7), value: amount("1.3"))
+        #expect(screen([earlier, nextWeek]).row(for: "EUR") == RatesScreen.Row(
+            currency: "EUR", rate: "1,1875\(gap)$", fieldText: "1,1875", upcoming: "1,3\(gap)$ from 9 March"
+        ))
+        #expect(screen([earlier, nextWeek], day: nextWeek.day).row(for: "EUR") == RatesScreen.Row(
+            currency: "EUR", rate: "1,3\(gap)$", fieldText: "1,3", upcoming: nil
+        ))
+        #expect(screen([earlier]).row(for: "USD") == nil)
+    }
+
+    /// Archiving the last account brought back the first-run screen, import button included,
+    /// for a ledger that refuses an import.
+    @Test func accountsTellAnArchivedOnlyLedgerFromAnEmptyOne() {
+        func screen(accounts: [Account] = [], categories: [LedgerCore.Category] = []) -> AccountsScreen {
+            AccountsScreen(
+                snapshot: LedgerSnapshot(
+                    ledgerID: UUID(), reportingCurrency: "USD", accounts: accounts, categories: categories
+                ),
+                today: sample.today
+            )
+        }
+        #expect(screen().emptyState == .noAccounts(offersImport: true))
+        // A ledger with a category and no account takes no import, so none is offered.
+        #expect(screen(categories: [sample.books]).emptyState == .noAccounts(offersImport: false))
+        let archivedOnly = screen(accounts: [sample.closed])
+        #expect(archivedOnly.emptyState == .allArchived)
+        #expect(archivedOnly.rows.isEmpty)
+        #expect(archivedOnly.archived.map(\.name) == ["Old jar"])
+        #expect(screen(accounts: [sample.envelope, sample.closed]).emptyState == nil)
+        #expect(AccountsScreen(snapshot: sample.snapshot).emptyState == nil)
+    }
+
+    /// Two incomes of 1 EUR at 1,004 USD on consecutive days. The second day starts at 1,004
+    /// and ends at 2,008, shown as 1 and 2,01 around a change of 1 with nothing between.
+    @Test func periodBalancesNameWhatRoundingLeavesOver() {
+        let (first, second) = (day("2024-03-01"), day("2024-03-02"))
+        func income(_ day: LedgerDay, _ sequence: Int = 0) -> Entry {
+            Entry(
+                id: UUID(), day: day, sequence: sequence, kind: .income,
+                postings: [Posting(accountID: sample.pocket.id, amount: Amount(1))], categoryID: sample.pay.id,
+                reportingAmount: amount("1.004")
+            )
+        }
+        func ledger(_ entries: [Entry]) -> LedgerSnapshot {
+            LedgerSnapshot(
+                ledgerID: UUID(), reportingCurrency: "USD", accounts: [sample.pocket], categories: [sample.pay, sample.books],
+                entries: entries, rates: [Rate(currency: "EUR", day: first, value: amount("1.004"))]
+            )
+        }
+        let snapshot = ledger([income(second), income(first)])
+        func overview(_ snapshot: LedgerSnapshot, _ period: Period, _ scope: ReportScope = .all) -> OverviewScreen {
+            OverviewScreen(snapshot: snapshot, period: period, scope: scope, settings: sample.settings)
+        }
+        func lines(_ lines: [OverviewScreen.Line]) -> [String] {
+            lines.map { "\($0.label) \($0.value)" }
+        }
+
+        let day = overview(snapshot, .day(second))
+        #expect(lines(day.flows) == ["Income 1\(gap)$", "Spending 0\(gap)$", "Net change 1\(gap)$"])
+        #expect(lines(day.balances) == ["Starting balance 1\(gap)$", "Rounding +0,01\(gap)$", "Ending balance 2,01\(gap)$"])
+        #expect(day.balances[1].tone == .neutral)
+        #expect(day.roundingNote != nil)
+
+        // Over both days the income itself is 2,008, and every line agrees.
+        let both = overview(snapshot, .allTime)
+        #expect(lines(both.flows) == ["Income 2,01\(gap)$", "Spending 0\(gap)$", "Net change 2,01\(gap)$"])
+        #expect(lines(both.balances) == ["Starting balance 0\(gap)$", "Ending balance 2,01\(gap)$"])
+        #expect(both.roundingNote == nil)
+        // In the account's own currency there is nothing to round.
+        #expect(overview(snapshot, .day(second), .account(sample.pocket.id)).roundingNote == nil)
+        #expect(lines(overview(snapshot, .day(second), .account(sample.pocket.id)).balances)
+            == ["Starting balance 1\(gap)€", "Ending balance 2\(gap)€"])
+
+        // The flows can miss their own total the same way: income of 1,004 and a correction
+        // of 1,004 make a change of 2,008.
+        let correction = Entry(
+            id: UUID(), day: second, sequence: 1, kind: .adjustment,
+            postings: [Posting(accountID: sample.pocket.id, amount: Amount(1))], reportingAmount: amount("1.004"),
+            origin: .manual
+        )
+        let mixed = overview(ledger([correction, income(second)]), .day(second))
+        #expect(lines(mixed.flows) == [
+            "Income 1\(gap)$", "Spending 0\(gap)$", "Balance adjustments 1\(gap)$", "Rounding +0,01\(gap)$",
+            "Net change 2,01\(gap)$",
+        ])
+        #expect(lines(mixed.balances) == ["Starting balance 0\(gap)$", "Ending balance 2,01\(gap)$"])
+        #expect(mixed.roundingNote != nil)
+
+        // Spending it again leaves the cent on the other side.
+        let expense = Entry(
+            id: UUID(), day: second.adding(days: 1), sequence: 0, kind: .expense,
+            postings: [Posting(accountID: sample.pocket.id, amount: Amount(-1))], categoryID: sample.books.id,
+            reportingAmount: amount("-1.004")
+        )
+        let spent = overview(ledger([expense, income(second), income(first)]), .day(expense.day))
+        #expect(lines(spent.flows) == ["Income 0\(gap)$", "Spending 1\(gap)$", "Net change \(AmountFormat.minus)1\(gap)$"])
+        #expect(lines(spent.balances) == [
+            "Starting balance 2,01\(gap)$", "Rounding \(AmountFormat.minus)0,01\(gap)$", "Ending balance 1\(gap)$",
+        ])
+
+        // The Transactions cards sit above day totals that are rounded one by one.
+        func transactions(_ period: Period, _ scope: ReportScope = .all, query: String = "") -> TransactionsScreen {
+            TransactionsScreen(
+                snapshot: snapshot, period: period, scope: scope, settings: sample.settings, today: second,
+                query: query
+            )
+        }
+        let list = transactions(.day(second))
+        #expect(list.startingBalance == "1\(gap)$")
+        #expect(list.endingBalance == "2,01\(gap)$")
+        #expect(list.sections.map(\.net) == ["1\(gap)$"])
+        #expect(list.roundingRemainder == "+0,01\(gap)$")
+        #expect(transactions(.allTime).sections.map(\.net) == ["1\(gap)$", "1\(gap)$"])
+        #expect(transactions(.allTime).roundingRemainder == "+0,01\(gap)$")
+        // A search lists some of the days, so its totals are not meant to add up.
+        #expect(transactions(.allTime, query: "Pay").roundingRemainder == nil)
+        #expect(transactions(.allTime, query: "  ").roundingRemainder == "+0,01\(gap)$")
+        #expect(transactions(.allTime, .account(sample.pocket.id)).roundingRemainder == nil)
+        #expect(TransactionsScreen(
+            snapshot: sample.snapshot, period: .month(year: 2024, month: 3), scope: .all,
+            settings: sample.settings, today: sample.today, query: ""
+        ).roundingRemainder == nil)
+    }
+
+    @Test func transactionsGroupByDayWithCards() {
+        let screen = TransactionsScreen(
+            snapshot: sample.snapshot, period: .month(year: 2024, month: 3), scope: .all,
+            settings: sample.settings, today: sample.today
+        )
+        #expect(screen.startingBalance == "5\(gap)$")
+        #expect(screen.endingBalance == "1\(thin)250,25\(gap)$")
+        #expect(screen.sections.map(\.dayNumber) == ["2", "1"])
+        #expect(screen.sections.map(\.relative) == ["TODAY", "YESTERDAY"])
+        #expect(screen.sections[0].monthYear == "MARCH 2024")
+        #expect(screen.sections[0].net == "\(AmountFormat.minus)4,50\(gap)$")
+        #expect(screen.sections[0].netTone == .expense)
+        #expect(screen.sections[1].net == "1\(thin)249,75\(gap)$")
+
+        let transfer = screen.sections[0].rows[0]
+        #expect(transfer.title == "Pocket")
+        #expect(transfer.subtitle == "Envelope")
+        #expect(transfer.amount == "10\(gap)$")
+        #expect(transfer.tone == .neutral)
+        #expect(transfer.isAccountTile)
+        #expect(transfer.accessibilityLabel == "Transfer from Envelope to Pocket, 10\(gap)$")
+
+        let expense = screen.sections[0].rows[1]
+        #expect(expense.title == "Books (Print)")
+        #expect(expense.subtitle == "Pocket")
+        #expect(expense.amount == "\(AmountFormat.minus)3\(gap)€")
+        #expect(expense.note == "Paperback")
+        #expect(expense.tone == .expense)
+        #expect(!expense.isAccountTile)
+        #expect(expense.accessibilityLabel == "Expense, Books (Print), Pocket, Paperback, \(AmountFormat.minus)3\(gap)€")
+
+        let adjustment = screen.sections[1].rows[0]
+        #expect(adjustment.title == "Balance adjustment")
+        #expect(adjustment.amount == "\(AmountFormat.minus)0,25\(gap)$")
+        #expect(adjustment.tone == .expense)
+        #expect(adjustment.accessibilityLabel == "Balance adjustment, Envelope, \(AmountFormat.minus)0,25\(gap)$")
+        let income = screen.sections[1].rows[1]
+        #expect(income.tone == .income)
+        #expect(income.amount == "+1\(thin)250\(gap)$")
+        #expect(income.accessibilityLabel == "Income, Pay, Envelope, +1\(thin)250\(gap)$")
+    }
+
+    /// Income and an expense can share a category name, an account, and an amount. The sign
+    /// and the spoken kind still tell them apart, with no help from color.
+    @Test func incomeAndExpenseRowsDifferWithoutColor() {
+        let account = sample.envelope
+        let spent = LedgerCore.Category(id: UUID(), kind: .expense, name: "Refunds", icon: "cart", color: "sky", position: 0)
+        let earned = LedgerCore.Category(id: UUID(), kind: .income, name: "Refunds", icon: "cart", color: "sky", position: 1)
+        func entry(_ kind: EntryKind, _ category: LedgerCore.Category, _ text: String, _ sequence: Int) -> Entry {
+            Entry(
+                id: UUID(), day: sample.today, sequence: sequence, kind: kind,
+                postings: [Posting(accountID: account.id, amount: amount(text))], categoryID: category.id,
+                reportingAmount: amount(text)
+            )
+        }
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [account], categories: [spent, earned],
+            entries: [entry(.income, earned, "20", 1), entry(.expense, spent, "-20", 0)]
+        )
+        let rows = TransactionsScreen(
+            snapshot: snapshot, period: .allTime, scope: .all, settings: sample.settings, today: sample.today
+        ).sections[0].rows
+        #expect(rows.map(\.title) == ["Refunds", "Refunds"])
+        #expect(rows.map(\.amount) == ["+20\(gap)$", "\(AmountFormat.minus)20\(gap)$"])
+        #expect(rows.map(\.accessibilityLabel) == [
+            "Income, Refunds, Envelope, +20\(gap)$", "Expense, Refunds, Envelope, \(AmountFormat.minus)20\(gap)$",
+        ])
+    }
+
+    /// An expense and an income of 0,0005 both rounded to `0 ₿`, with only color between them.
+    @Test func tinyMovementsKeepTheirDirection() {
+        let coins = Account(id: UUID(), name: "Coins", currency: "BTC", icon: "bag", color: "amber", position: 0)
+        let fees = LedgerCore.Category(id: UUID(), kind: .expense, name: "Fees", icon: "cart", color: "sky", position: 0)
+        let mined = LedgerCore.Category(id: UUID(), kind: .income, name: "Mined", icon: "cart", color: "mint", position: 1)
+        func entry(_ kind: EntryKind, _ category: LedgerCore.Category, _ text: String, _ sequence: Int) -> Entry {
+            Entry(
+                id: UUID(), day: sample.today, sequence: sequence, kind: kind,
+                postings: [Posting(accountID: coins.id, amount: amount(text))], categoryID: category.id,
+                reportingAmount: amount(text)
+            )
+        }
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "BTC", accounts: [coins], categories: [fees, mined],
+            entries: [entry(.income, mined, "0.0005", 1), entry(.expense, fees, "-0.0005", 0)]
+        )
+        let section = TransactionsScreen(
+            snapshot: snapshot, period: .allTime, scope: .all, settings: sample.settings, today: sample.today
+        ).sections[0]
+        #expect(section.rows.map(\.amount) == ["+0,0005\(gap)₿", "\(AmountFormat.minus)0,0005\(gap)₿"])
+        #expect(section.rows[1].accessibilityLabel == "Expense, Fees, Coins, \(AmountFormat.minus)0,0005\(gap)₿")
+        // The day's net is a total and rounds as before.
+        #expect(section.net == "0\(gap)₿")
+    }
+
+    /// The CSV grammar takes an amount of zero. A zero has no sign, so income and an expense
+    /// of nothing both read `0 $`, with only color between them.
+    @Test func zeroIncomeAndExpenseKeepTheirDirection() {
+        let account = sample.envelope
+        func entry(_ kind: EntryKind, _ category: LedgerCore.Category, _ sequence: Int) -> Entry {
+            Entry(
+                id: UUID(), day: sample.today, sequence: sequence, kind: kind,
+                postings: [Posting(accountID: account.id, amount: .zero)], categoryID: category.id,
+                reportingAmount: .zero
+            )
+        }
+        let transfer = Entry(
+            id: UUID(), day: sample.today, sequence: 0, kind: .transfer,
+            postings: [Posting(accountID: account.id, amount: amount("-2")), Posting(accountID: sample.pocket.id, amount: .zero)],
+            reportingAmount: .zero
+        )
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [account, sample.pocket],
+            categories: [sample.books, sample.pay],
+            entries: [entry(.income, sample.pay, 2), entry(.expense, sample.books, 1), transfer]
+        )
+        func rows(_ scope: ReportScope) -> [TransactionsScreen.Row] {
+            TransactionsScreen(
+                snapshot: snapshot, period: .allTime, scope: scope, settings: sample.settings, today: sample.today
+            ).sections[0].rows
+        }
+        let zeros = ["+0\(gap)$", "\(AmountFormat.minus)0\(gap)$"]
+        #expect(rows(.all).map(\.amount) == zeros + ["2\(gap)$"])
+        #expect(rows(.all).prefix(2).map(\.accessibilityLabel) == [
+            "Income, Pay, Envelope, +0\(gap)$", "Expense, Books, Envelope, \(AmountFormat.minus)0\(gap)$",
+        ])
+        #expect(rows(.account(account.id)).map(\.amount) == zeros + ["\(AmountFormat.minus)2\(gap)$"])
+        // A transfer names its two accounts, so the side that received nothing stays a plain zero.
+        #expect(rows(.account(sample.pocket.id)).map(\.amount) == ["0\(gap)€"])
+        // A total of nothing is not a movement and takes no sign.
+        #expect(TransactionsScreen(
+            snapshot: snapshot, period: .allTime, scope: .all, settings: sample.settings, today: sample.today
+        ).sections[0].net == "0\(gap)$")
+    }
+
+    /// An import takes two accounts of one name in two currencies. The scope menu then showed
+    /// two identical items, and so did the account menu of the entry form.
+    @Test func sameNamedAccountsAreToldApartInMenus() {
+        func account(_ name: String, _ currency: String, _ position: Int, archived: Bool = false) -> Account {
+            Account(
+                id: UUID(), name: name, currency: currency, icon: "bag", color: "green", position: position,
+                isArchived: archived
+            )
+        }
+        let accounts = [
+            account("Cash", "USD", 0), account("Card", "USD", 1), account("Cash", "EUR", 2),
+            account("Card", "EUR", 3, archived: true), account(" Jar", "USD", 4), account("Jar ", "JPY", 5),
+        ]
+        let snapshot = LedgerSnapshot(ledgerID: UUID(), reportingCurrency: "USD", accounts: accounts)
+        let choices = AccountChoice.active(in: snapshot)
+        // The archived Card is not offered, so the active one needs no code.
+        #expect(choices.map(\.title) == ["Cash (USD)", "Card", "Cash (EUR)", " Jar (USD)", "Jar  (JPY)"])
+        #expect(choices.map(\.id) == accounts.filter { !$0.isArchived }.map(\.id))
+        #expect(choices.map(\.icon) == Array(repeating: "bag", count: 5))
+        // Every name on its own stays as it is.
+        #expect(AccountChoice.active(in: sample.snapshot).map(\.title) == ["Envelope", "Pocket"])
+    }
+
+    /// Totals too large for a `Double` used to divide infinity by infinity and stop the app.
+    @Test func overviewSharesSurviveHugeTotals() {
+        let account = sample.envelope
+        let huge = String(repeating: "9", count: 400)
+        func entry(_ category: LedgerCore.Category, _ text: String, _ sequence: Int) -> Entry {
+            Entry(
+                id: UUID(), day: sample.today, sequence: sequence, kind: .expense,
+                postings: [Posting(accountID: account.id, amount: amount("-1"))], categoryID: category.id,
+                reportingAmount: amount("-" + text)
+            )
+        }
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [account], categories: [sample.books, sample.travel],
+            entries: [entry(sample.books, huge, 1), entry(sample.travel, huge, 0)]
+        )
+        #expect(amount(huge).approximateValue == .greatestFiniteMagnitude)
+        #expect(amount("-" + huge).approximateValue == -.greatestFiniteMagnitude)
+        let screen = OverviewScreen(snapshot: snapshot, period: .allTime, scope: .all, settings: sample.settings)
+        #expect(screen.spending.map(\.percent) == ["50%", "50%"])
+        #expect(screen.spending.map(\.share) == [0.5, 0.5])
+        let ring = CategoriesScreen(snapshot: snapshot, period: .allTime, scope: .all, settings: sample.settings)
+        #expect(ring.segments.allSatisfy { $0.value.isFinite })
+    }
+
+    @Test func overviewRoundsPercentagesOnceAtTheHalfPercentBoundary() {
+        func percentages(_ part: Int) -> [String] {
+            func expense(_ category: LedgerCore.Category, _ value: Int) -> Entry {
+                Entry(
+                    id: UUID(), day: sample.today, sequence: category.position, kind: .expense,
+                    postings: [Posting(accountID: sample.envelope.id, amount: Amount(-value))],
+                    categoryID: category.id, reportingAmount: Amount(-value)
+                )
+            }
+            let snapshot = LedgerSnapshot(
+                ledgerID: UUID(), reportingCurrency: "USD", accounts: [sample.envelope],
+                categories: [sample.books, sample.travel],
+                entries: [expense(sample.travel, 100_000 - part), expense(sample.books, part)]
+            )
+            return OverviewScreen(snapshot: snapshot, period: .allTime, scope: .all, settings: sample.settings)
+                .spending.map(\.percent)
+        }
+        #expect(percentages(499) == ["100%", "0%"])
+        #expect(percentages(500) == ["100%", "1%"])
+        #expect(percentages(501) == ["99%", "1%"])
+    }
+
+    @Test func accountScopeShowsNativeMovements() {
+        let screen = TransactionsScreen(
+            snapshot: sample.snapshot, period: .allTime, scope: .account(sample.pocket.id),
+            settings: sample.settings, today: sample.today
+        )
+        #expect(screen.startingBalance == "4\(gap)€")
+        #expect(screen.endingBalance == "9\(gap)€")
+        #expect(screen.sections.count == 1)
+        // Within one account a transfer has a direction too.
+        #expect(screen.sections[0].rows.map(\.amount) == ["+8\(gap)€", "\(AmountFormat.minus)3\(gap)€"])
+        #expect(screen.sections[0].rows[0].accessibilityLabel == "Transfer from Envelope to Pocket, +8\(gap)€")
+        #expect(screen.sections[0].net == "5\(gap)€")
+
+        let found = TransactionsScreen(
+            snapshot: sample.snapshot, period: .allTime, scope: .all, settings: sample.settings,
+            today: sample.today, query: "PAPER"
+        )
+        #expect(found.sections.flatMap(\.rows).map(\.title) == ["Books (Print)"])
+    }
+
+    @Test func categoriesRollSubcategoriesIntoTheRing() {
+        let screen = CategoriesScreen(
+            snapshot: sample.snapshot, period: .month(year: 2024, month: 3), scope: .all,
+            settings: sample.settings
+        )
+        #expect(screen.tiles.map(\.name) == ["Books", "Travel"])
+        #expect(screen.tiles.map(\.total) == ["5\(gap)$", "0\(gap)$"])
+        #expect(screen.segments.map(\.id) == [sample.books.id])
+        #expect(screen.expenseTotal == "5\(gap)$")
+        #expect(screen.incomeTotal == "1\(thin)250\(gap)$")
+
+        let income = CategoriesScreen(
+            snapshot: sample.snapshot, kind: .income, period: .allTime, scope: .all, settings: sample.settings
+        )
+        #expect(income.tiles.map(\.name) == ["Pay"])
+    }
+
+    @Test func overviewListsFlowsAndShares() {
+        let screen = OverviewScreen(
+            snapshot: sample.snapshot, period: .month(year: 2024, month: 3), scope: .all,
+            settings: sample.settings
+        )
+        #expect(screen.flows.map(\.label) == ["Income", "Spending", "Balance adjustments", "Net change"])
+        #expect(screen.flows.map(\.value) == [
+            "1\(thin)250\(gap)$", "4,50\(gap)$", "\(AmountFormat.minus)0,25\(gap)$", "1\(thin)245,25\(gap)$",
+        ])
+        #expect(screen.balances.map(\.value) == ["5\(gap)$", "1\(thin)250,25\(gap)$"])
+        #expect(screen.spending.map(\.name) == ["Books"])
+        #expect(screen.spending.first?.percent == "100%")
+        #expect(screen.income.first?.share == 1)
+
+        let native = OverviewScreen(
+            snapshot: sample.snapshot, period: .allTime, scope: .account(sample.pocket.id),
+            settings: sample.settings
+        )
+        #expect(native.flows.map(\.label) == ["Income", "Spending", "Transfers", "Net change"])
+    }
+
+    @Test func periodTitlesAndOptions() {
+        let settings = PeriodSettings()
+        let today = day("2026-11-25")
+        #expect(PeriodText.title(.year(2026), settings: settings, today: today) == "YEAR 2026")
+        #expect(PeriodText.title(.month(year: 2026, month: 11), settings: settings, today: today) == "NOVEMBER 2026")
+        #expect(PeriodText.title(.week(start: day("2026-11-23")), settings: settings, today: today) == "23 – 29 NOV")
+        #expect(PeriodText.title(.week(start: day("2025-12-29")), settings: settings, today: today) == "29 DEC 2025 – 4 JAN 2026")
+        #expect(PeriodText.title(.day(today), settings: settings, today: today) == "TODAY")
+        #expect(PeriodText.title(.day(day("2026-11-24")), settings: settings, today: today) == "24 NOVEMBER")
+        #expect(PeriodText.title(.day(day("2025-11-24")), settings: settings, today: today) == "24 NOVEMBER 2025")
+        #expect(PeriodText.title(.allTime, settings: settings, today: today) == "ALL TIME")
+        #expect(PeriodText.title(.range(start: day("2026-01-01"), end: day("2026-12-31")), settings: settings, today: today)
+            == "1 JAN – 31 DEC 2026")
+        #expect(PeriodText.badge(.year(2026)) == "365")
+
+        let options = PeriodOption.all(current: .year(2026), today: today, settings: settings)
+        #expect(options.map(\.title) == ["Select range", "All time", "Select day", "Week", "Today", "Year", "Month"])
+        #expect(options.map(\.subtitle) == [
+            "1 Jan – 31 Dec 2026", "", "", "23 – 29 Nov", "25 November", "Year 2026", "November 2026",
+        ])
+        #expect(options.filter(\.isSelected).map(\.kind) == [.year])
+        #expect(options[3].period == .week(start: day("2026-11-23")))
+        let picked = PeriodOption.all(current: .day(day("2026-11-20")), today: today, settings: settings)
+        #expect(picked.filter(\.isSelected).map(\.kind) == [.selectDay])
+        #expect(picked[2].subtitle == "20 November")
+    }
+}
