@@ -33,4 +33,15 @@ import Testing
         #expect(LedgerDay(iso: "2026-11-23")?.weekday == 1)
         #expect(LedgerDay(iso: "2026-11-29")?.weekday == 7)
     }
+
+    @Test func splitsCategoryLabels() {
+        #expect(CategoryLabel.split("Travel (Hotels (EU))").parent == "Travel")
+        #expect(CategoryLabel.split("Travel (Hotels (EU))").child == "Hotels (EU)")
+        #expect(CategoryLabel.split("Sample books (Print)").child == "Print")
+        for whole in ["Travel ()", "Travel (Hotels (EU)", "Allowance", "Travel(Hotels)", " (Hotels)", "A) (B"] {
+            let split = CategoryLabel.split(whole)
+            #expect(split.parent == whole)
+            #expect(split.child == nil)
+        }
+    }
 }
