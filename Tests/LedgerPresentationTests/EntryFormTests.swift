@@ -1,0 +1,1017 @@
+import Foundation
+import LedgerCore
+import Testing
+@testable import LedgerPresentation
+
+private let thin = AmountFormat.groupSeparator
+
+private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
+    var keypad = start
+    for character in keys {
+        switch character {
+        case "0"..."9": keypad.press(.digit(Int(String(character))!))
+        case ".": keypad.press(.decimal)
+        case "+": keypad.press(.operation(.add))
+        case "-": keypad.press(.operation(.subtract))
+        case "*": keypad.press(.operation(.multiply))
+        case "/": keypad.press(.operation(.divide))
+        case "=": keypad.press(.equals)
+        case "<": keypad.press(.backspace)
+        case "C": keypad.press(.clear)
+        default: break
+        }
+    }
+    return keypad
+}
+
+@Suite struct KeypadTests {
+    @Test func typesDigitsWithLimits() {
+        #expect(Keypad().display == "0")
+        #expect(Keypad().value == nil)
+        #expect(typed("1250.5").display == "1\(thin)250,5")
+        #expect(typed("1250.5").value?.text == "1250.5")
+        #expect(typed("0012").value?.text == "12")
+        #expect(typed(".5").display == "0,5")
+        #expect(typed("1.239").value?.text == "1.23")
+        #expect(typed("1..2").value?.text == "1.2")
+        #expect(typed("12.").display == "12,")
+        #expect(typed("12.").value?.text == "12")
+        #expect(typed("1234567890123456").value?.text == "123456789012")
+    }
+
+    @Test func calculates() {
+        #expect(typed("12+30").display == "12 + 30")
+        #expect(typed("12+30").value?.text == "42")
+        #expect(typed("12+30=").display == "42")
+        #expect(typed("100-30*2").value?.text == "140")
+        #expect(typed("10/4=").value?.text == "2.5")
+        #expect(typed("10/3=").value?.text == "3.33")
+        #expect(typed("5-8=").display == "\(AmountFormat.minus)3")
+        #expect(typed("5-8=").value?.isNegative == true)
+        #expect(typed("7/0=").display == "7 ÷ 0")
+        #expect(typed("7/0").value == nil)
+        #expect(typed("+5").value?.text == "5")
+        #expect(typed("8+").value?.text == "8")
+        #expect(typed("8+=").display == "8")
+    }
+
+    /// Rounding each step to cents used to turn 1,23 × 0,5 × 2 into 1,24 and 1 ÷ 3 × 3 into 0,99.
+    @Test func chainStaysExactUntilItEnds() {
+        #expect(typed("1.23*0.5*2").value?.text == "1.23")
+        #expect(typed("1.23*0.5*2=").display == "1,23")
+        #expect(typed("1/3*3").value?.text == "1")
+        #expect(typed("1/3*3=").display == "1")
+        #expect(typed("2/3*3+1=").value?.text == "3")
+        #expect(typed("100/7*7").value?.text == "100")
+
+        // The field shows the amount so far in cents while the exact one is carried on.
+        #expect(typed("1/3*").display == "0,33 \u{00D7}")
+        #expect(typed("1/3*").value?.text == "0.33")
+        #expect(typed("1.23*0.5*").display == "0,62 \u{00D7}")
+        #expect(typed("1.23*0.5+").value?.text == "0.62")
+
+        // A single operation still ends in cents, half away from zero.
+        #expect(typed("1.23*0.5").value?.text == "0.62")
+        #expect(typed("1.23*0.5=").display == "0,62")
+        #expect(typed("0.01/3=").display == "0")
+
+        // The equals key and erasing the operation both settle on the amount shown, so the
+        // chain goes on from that.
+        #expect(typed("1/3=*3=").value?.text == "0.99")
+        #expect(typed("1/3*<*3=").value?.text == "0.99")
+        #expect(typed("1/3*<").display == "0,33")
+        #expect(typed("1/3*<").value?.text == "0.33")
+
+        // A result too long for an amount is refused: the next operation and the equals key
+        // leave the field as it is.
+        let tooLong = "999\(thin)999\(thin)999\(thin)999 \u{00D7} 999\(thin)999\(thin)999\(thin)999"
+        #expect(typed("999999999999*999999999999").value == nil)
+        #expect(typed("999999999999*999999999999+").display == tooLong)
+        #expect(typed("999999999999*999999999999=").display == tooLong)
+    }
+
+    /// 1 ÷ 12 × 1,5 is exactly 0,125. A quotient cut to a fixed number of digits made it
+    /// 0,1249…, which the keypad showed and saved as 0,12.
+    @Test func quotientIsNotRoundedBeforeTheNextOperation() {
+        #expect(typed("1/12*1.5").value?.text == "0.13")
+        #expect(typed("1/12*1.5=").display == "0,13")
+        #expect(typed("1/12*1.5=").value?.text == "0.13")
+        // Below zero the half goes away from zero as well.
+        #expect(typed("0-1/12*1.5").value?.text == "-0.13")
+        #expect(typed("0-1/12*1.5=").display == "\(AmountFormat.minus)0,13")
+        // Divisions in a row, and a quotient that a later step brings to a half cent.
+        #expect(typed("1/3/4*1.5").value?.text == "0.13")
+        #expect(typed("5/12*1.5+0.37").value?.text == "1")
+        #expect(typed("7/12*1.5=").display == "0,88")
+        // The field still shows each step in cents.
+        #expect(typed("1/12*").display == "0,08 \u{00D7}")
+        #expect(typed("1/12*1.5").display == "0,08 \u{00D7} 1,5")
+        // A division by zero leaves the field as it is and has no amount to save.
+        #expect(typed("1/12/0*").display == "0,08 \u{00F7} 0")
+        #expect(typed("1/12/0").value == nil)
+    }
+
+    @Test func erasesAndReplacesResults() {
+        #expect(typed("12+3<").display == "12 +")
+        #expect(typed("12+3<<").display == "12")
+        #expect(typed("12<<").display == "0")
+        #expect(typed("12<<<").isEmpty)
+        #expect(typed("12+3C").isEmpty)
+        // A digit after a result starts a new number. An operation continues from it.
+        #expect(typed("2+3=7").value?.text == "7")
+        #expect(typed("2+3=+7").value?.text == "12")
+        #expect(typed("5-8=<").isEmpty)
+    }
+
+    @Test func loadedAmountStaysExactUntilEdited() throws {
+        let stored = amount("12.3456789012345678901")
+        #expect(Keypad(amount: stored).value == stored)
+        #expect(typed("5", into: Keypad(amount: stored)).value?.text == "5")
+        #expect(typed("+1", into: Keypad(amount: amount("2.5"))).value?.text == "3.5")
+        #expect(typed("<", into: Keypad(amount: amount("2.5"))).display == "2,")
+        // A calculation on a stored amount keeps that amount's digits.
+        #expect(typed("+1=", into: Keypad(amount: stored)).value?.text == "13.3456789012345678901")
+        #expect(typed("*2/2", into: Keypad(amount: stored)).value == stored)
+        // A stored zero is an amount, not an empty field.
+        #expect(Keypad(amount: .zero).value == .zero)
+        #expect(Keypad(amount: .zero).display == "0")
+    }
+}
+
+@Suite struct EntryFormTests {
+    private let sample = Sample()
+
+    @Test func newEntryPreselectsTheStarredAccount() throws {
+        let snapshot = sample.snapshot
+        var form = EntryForm(kind: .expense, snapshot: snapshot, today: sample.today, categoryID: sample.books.id)
+        #expect(form.accountID == sample.envelope.id)
+        #expect(form.day == sample.today)
+        #expect(form.problem(in: snapshot) == "Enter an amount greater than zero.")
+
+        form.press(.digit(7), in: snapshot)
+        form.press(.decimal, in: snapshot)
+        form.press(.digit(5), in: snapshot)
+        form.note = "Atlas"
+        #expect(form.problem(in: snapshot) == nil)
+        let draft = try form.draft(in: snapshot)
+        #expect(draft == EntryDraft(
+            kind: .expense, day: sample.today, accountID: sample.envelope.id, amount: amount("7.5"),
+            categoryID: sample.books.id, note: "Atlas"
+        ))
+
+        form.categoryID = sample.pay.id
+        #expect(form.problem(in: snapshot) == "That category does not match the entry type.")
+        form.categoryID = nil
+        #expect(form.problem(in: snapshot) == "Choose a category.")
+    }
+
+    @Test func crossCurrencyTransferNeedsBothAmounts() throws {
+        let snapshot = sample.snapshot
+        var form = EntryForm(kind: .transfer, snapshot: snapshot, today: sample.today, accountID: sample.envelope.id)
+        #expect(form.problem(in: snapshot) == "Choose the receiving account.")
+        form.choose(counterAccount: sample.pocket.id, in: snapshot)
+        #expect(form.needsCounterAmount(in: snapshot))
+        form.press(.digit(1), in: snapshot)
+        form.press(.digit(0), in: snapshot)
+        #expect(form.problem(in: snapshot) == "Enter the amount the other account receives.")
+
+        form.activeField = .counterAmount
+        form.press(.digit(8), in: snapshot)
+        let draft = try form.draft(in: snapshot)
+        #expect(draft.amount.text == "10")
+        #expect(draft.counterAmount?.text == "8")
+        #expect(draft.counterAccountID == sample.pocket.id)
+
+        form.swapAccounts(in: snapshot)
+        let reversed = try form.draft(in: snapshot)
+        #expect(reversed.accountID == sample.pocket.id)
+        #expect(reversed.amount.text == "8")
+        #expect(reversed.counterAmount?.text == "10")
+
+        // Choosing the source as the destination moves the source, so the form never holds
+        // one account twice. The ledger refuses such a draft from anywhere else.
+        form.choose(counterAccount: sample.pocket.id, in: snapshot)
+        #expect(form.accountID == sample.envelope.id)
+        #expect(form.counterAccountID == sample.pocket.id)
+        #expect(form.amount.isEmpty)
+        #expect(throws: LedgerError.sameAccountTransfer) {
+            try snapshot.resolve(EntryDraft(
+                kind: .transfer, day: sample.today, accountID: sample.pocket.id, amount: amount("1"),
+                counterAccountID: sample.pocket.id
+            ))
+        }
+    }
+
+    @Test func changingTheSourceCurrencyRequiresANewAmount() throws {
+        let wallets = Wallets()
+        let stored = Entry(
+            id: UUID(), day: sample.today, sequence: 0, kind: .transfer,
+            postings: [
+                Posting(accountID: wallets.yen.id, amount: Amount(-750)),
+                Posting(accountID: wallets.dollars.id, amount: Amount(5)),
+            ], reportingAmount: .zero
+        )
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: wallets.snapshot.accounts, entries: [stored]
+        )
+        var form = EntryForm(editing: stored, in: snapshot)
+        form.choose(account: wallets.spareYen.id, in: snapshot)
+        #expect(try form.draft(in: snapshot).amount == Amount(750))
+
+        // A different dollar source collapses the two fields into one. The yen amount
+        // must never become the amount of that dollar transfer.
+        form.activeField = .counterAmount
+        form.choose(account: wallets.spareDollars.id, in: snapshot)
+        #expect(!form.needsCounterAmount(in: snapshot))
+        #expect(form.activeField == .amount)
+        #expect(form.amount.isEmpty)
+        #expect(throws: LedgerError.amountNotPositive) { try form.draft(in: snapshot) }
+        form.press(.digit(5), in: snapshot)
+        let draft = try form.draft(in: snapshot)
+        #expect(try snapshot.resolve(draft, replacing: stored).postings.map(\.amount) == [Amount(-5), Amount(5)])
+
+        // The same rule applies when two fields become visible and to a non-transfer.
+        form.choose(account: wallets.yen.id, in: snapshot)
+        #expect(form.amount.isEmpty)
+        #expect(form.counterAmount.value == Amount(5))
+        var expense = EntryForm(
+            kind: .expense, snapshot: snapshot, today: sample.today, accountID: wallets.dollars.id
+        )
+        expense.press(.digit(7), in: snapshot)
+        expense.press(.operation(.add), in: snapshot)
+        expense.choose(account: wallets.yen.id, in: snapshot)
+        #expect(expense.amount == Keypad())
+    }
+
+    /// Editing a 5 USD transfer and picking a JPY destination used to save 5 JPY as received.
+    @Test func receivedAmountDoesNotMoveToAnotherCurrency() throws {
+        let wallets = Wallets()
+        let snapshot = wallets.snapshot
+        var form = EntryForm(editing: try #require(snapshot.entry(wallets.transferID)), in: snapshot)
+        #expect(!form.needsCounterAmount(in: snapshot))
+        #expect(form.counterAmount.value?.text == "5")
+
+        // Another account in the same currency keeps the transfer as it is.
+        form.choose(counterAccount: wallets.spareDollars.id, in: snapshot)
+        #expect(form.counterAmount.value?.text == "5")
+        #expect(try form.draft(in: snapshot).counterAmount == nil)
+
+        // A yen account receives yen, and nobody has said how many.
+        form.choose(counterAccount: wallets.yen.id, in: snapshot)
+        #expect(form.needsCounterAmount(in: snapshot))
+        #expect(form.counterAmount.isEmpty)
+        #expect(form.amount.value?.text == "5")
+        #expect(form.problem(in: snapshot) == "Enter the amount the other account receives.")
+
+        form.activeField = .counterAmount
+        for key in [Keypad.Key.digit(7), .digit(5), .digit(0)] {
+            form.press(key, in: snapshot)
+        }
+        #expect(try form.draft(in: snapshot).counterAmount?.text == "750")
+
+        // The typed amount stays with its currency: on to another yen account, and through a
+        // swap, where each side keeps its own.
+        form.choose(counterAccount: wallets.spareYen.id, in: snapshot)
+        #expect(form.counterAmount.value?.text == "750")
+        form.swapAccounts(in: snapshot)
+        #expect(form.accountID == wallets.spareYen.id)
+        #expect(form.amount.value?.text == "750")
+        #expect(form.counterAmount.value?.text == "5")
+        form.choose(account: wallets.dollars.id, in: snapshot)
+        #expect(form.accountID == wallets.dollars.id)
+        #expect(form.counterAccountID == wallets.spareYen.id)
+        #expect(form.amount.value?.text == "5")
+        #expect(form.counterAmount.value?.text == "750")
+
+        // Back to a dollar destination, the yen do not turn into dollars either.
+        form.choose(counterAccount: wallets.spareDollars.id, in: snapshot)
+        #expect(form.counterAmount.isEmpty)
+        let draft = try form.draft(in: snapshot)
+        #expect(draft.counterAmount == nil)
+        #expect(try snapshot.resolve(draft, replacing: snapshot.entry(wallets.transferID)).postings.map(\.amount.text) == ["-5", "5"])
+    }
+
+    /// 750 typed as yen used to be saved as 750 dollars: another writer changed the unused
+    /// account's currency, and a refresh for an unrelated command handed the open form the
+    /// new snapshot, which it read the currency from at Save.
+    @Test func typedAmountStaysInTheCurrencyItWasEnteredIn() throws {
+        let wallets = Wallets()
+        // `#expect` cannot call a mutating method, so the answer is taken first.
+        var dropped: Bool
+        let before = wallets.snapshot
+        let after = wallets.snapshot(moving: wallets.spareYen.id, to: "USD")
+        var form = EntryForm(
+            kind: .expense, snapshot: before, today: sample.today, accountID: wallets.spareYen.id,
+            categoryID: wallets.food.id
+        )
+        for key in [Keypad.Key.digit(7), .digit(5), .digit(0)] {
+            form.press(key, in: before)
+        }
+        #expect(try form.draft(in: before).amount == Amount(750))
+
+        // Against the new snapshot the yen amount is not an amount of that account any more.
+        #expect(form.hasStaleAmounts(in: after))
+        #expect(throws: LedgerError.currencyChanged) { try form.draft(in: after) }
+        #expect(form.problem(in: after) == LedgerError.currencyChanged.errorDescription)
+        #expect(!form.hasStaleAmounts(in: before))
+
+        // A key does not add digits to it either.
+        var typing = form
+        typing.press(.digit(2), in: after)
+        #expect(typing.amount.value == Amount(2))
+        #expect(try typing.draft(in: after).amount == Amount(2))
+
+        // The screen empties it once, says so, and takes a new amount in the new currency.
+        dropped = form.dropStaleAmounts(in: after)
+        #expect(dropped)
+        #expect(form.amount.isEmpty)
+        #expect(form.activeField == .amount)
+        #expect(!form.hasStaleAmounts(in: after))
+        dropped = form.dropStaleAmounts(in: after)
+        #expect(!dropped)
+        #expect(throws: LedgerError.amountNotPositive) { try form.draft(in: after) }
+        form.press(.digit(5), in: after)
+        #expect(try form.draft(in: after).amount == Amount(5))
+        dropped = form.dropStaleAmounts(in: after)
+        #expect(!dropped)
+        #expect(form.amount.value == Amount(5))
+
+        // An amount on an account that kept its currency is left alone.
+        var untouched = EntryForm(
+            kind: .expense, snapshot: before, today: sample.today, accountID: wallets.dollars.id,
+            categoryID: wallets.food.id
+        )
+        untouched.press(.digit(5), in: before)
+        #expect(!untouched.hasStaleAmounts(in: after))
+        dropped = untouched.dropStaleAmounts(in: after)
+        #expect(!dropped)
+        #expect(try untouched.draft(in: after).amount == Amount(5))
+
+        // An account that is gone has no currency for the amount to be in.
+        let without = LedgerSnapshot(
+            ledgerID: before.ledgerID, reportingCurrency: "USD",
+            accounts: before.accounts.filter { $0.id != wallets.spareYen.id }, categories: before.categories,
+            entries: before.entries, rates: before.rates
+        )
+        var orphan = EntryForm(
+            kind: .expense, snapshot: before, today: sample.today, accountID: wallets.spareYen.id,
+            categoryID: wallets.food.id
+        )
+        orphan.press(.digit(5), in: before)
+        #expect(throws: LedgerError.currencyChanged) { try orphan.draft(in: without) }
+        dropped = orphan.dropStaleAmounts(in: without)
+        #expect(dropped)
+    }
+
+    /// Each side of a transfer keeps to its own currency, and an amount that was loaded
+    /// from a stored entry counts as entered in the currency it was loaded in.
+    @Test func transferAmountsFollowTheCurrencyOfTheirOwnSide() throws {
+        let wallets = Wallets()
+        // `#expect` cannot call a mutating method, so the answer is taken first.
+        var dropped: Bool
+        let before = wallets.snapshot
+        let after = wallets.snapshot(moving: wallets.spareYen.id, to: "USD")
+        var form = EntryForm(
+            kind: .transfer, snapshot: before, today: sample.today, accountID: wallets.dollars.id,
+            counterAccountID: wallets.spareYen.id
+        )
+        form.press(.digit(5), in: before)
+        form.activeField = .counterAmount
+        for key in [Keypad.Key.digit(7), .digit(5), .digit(0)] {
+            form.press(key, in: before)
+        }
+        #expect(try form.draft(in: before).counterAmount == Amount(750))
+
+        // The receiving account now holds dollars. 750 yen are not 750 dollars.
+        #expect(form.hasStaleAmounts(in: after))
+        #expect(throws: LedgerError.currencyChanged) { try form.draft(in: after) }
+        dropped = form.dropStaleAmounts(in: after)
+        #expect(dropped)
+        #expect(form.amount.value == Amount(5))
+        #expect(form.counterAmount.isEmpty)
+        #expect(form.activeField == .amount)
+        // It is now a transfer within one currency, which needs the one amount that is left.
+        #expect(!form.needsCounterAmount(in: after))
+        let draft = try form.draft(in: after)
+        #expect(try after.resolve(draft).postings.map(\.amount.text) == ["-5", "5"])
+
+        // The other way round, one amount turns into a transfer that needs two. The dollars
+        // sent stay, and nothing is received until someone says how much.
+        let split = wallets.snapshot(moving: wallets.spareDollars.id, to: "JPY")
+        var even = EntryForm(
+            kind: .transfer, snapshot: before, today: sample.today, accountID: wallets.dollars.id,
+            counterAccountID: wallets.spareDollars.id
+        )
+        even.press(.digit(5), in: before)
+        #expect(!even.hasStaleAmounts(in: split))
+        dropped = even.dropStaleAmounts(in: split)
+        #expect(!dropped)
+        #expect(even.amount.value == Amount(5))
+        #expect(throws: LedgerError.counterAmountRequired) { try even.draft(in: split) }
+
+        // A stored transfer opened for editing: its received 5 was loaded as dollars.
+        var stored = EntryForm(editing: try #require(before.entry(wallets.transferID)), in: before)
+        #expect(stored.hasStaleAmounts(in: split))
+        #expect(throws: LedgerError.currencyChanged) { try stored.draft(in: split) }
+        dropped = stored.dropStaleAmounts(in: split)
+        #expect(dropped)
+        #expect(stored.amount.value == Amount(5))
+        #expect(stored.counterAmount.isEmpty)
+
+        // After a Save the ledger refused, both amounts go and the new currencies are taken.
+        var refused = EntryForm(editing: try #require(before.entry(wallets.transferID)), in: before)
+        refused.activeField = .counterAmount
+        refused.clearAmounts(in: split)
+        #expect(refused.amount.isEmpty)
+        #expect(refused.counterAmount.isEmpty)
+        #expect(refused.activeField == .amount)
+        #expect(!refused.hasStaleAmounts(in: split))
+        dropped = refused.dropStaleAmounts(in: split)
+        #expect(!dropped)
+    }
+
+    /// An adjustment's amount was never typed, so there is nothing to type again. It is
+    /// neither emptied nor saved into the new currency.
+    @Test func adjustmentIsNotSavedIntoAnotherCurrency() throws {
+        let wallets = Wallets()
+        let adjustment = Entry(
+            id: UUID(), day: sample.today, sequence: 0, kind: .adjustment,
+            postings: [Posting(accountID: wallets.spareYen.id, amount: Amount(750))],
+            reportingAmount: amount("5.025"), origin: .manual
+        )
+        func snapshot(_ currency: String) -> LedgerSnapshot {
+            let base = wallets.snapshot(moving: wallets.spareYen.id, to: currency)
+            return LedgerSnapshot(
+                ledgerID: base.ledgerID, reportingCurrency: "USD", accounts: base.accounts,
+                categories: base.categories, entries: [adjustment], rates: base.rates
+            )
+        }
+        var form = EntryForm(editing: adjustment, in: snapshot("JPY"))
+        form.note = "counted"
+        #expect(try form.draft(in: snapshot("JPY")).amount == Amount(750))
+        #expect(throws: LedgerError.currencyChanged) { try form.draft(in: snapshot("USD")) }
+        let dropped = form.dropStaleAmounts(in: snapshot("USD"))
+        #expect(!dropped)
+        form.clearAmounts(in: snapshot("USD"))
+        #expect(form.amount.value == Amount(750))
+        #expect(throws: LedgerError.currencyChanged) { try form.draft(in: snapshot("USD")) }
+    }
+
+    /// An import can hold a zero amount. The form shows it and saves around it, and still asks
+    /// for a real amount once the movement itself changes.
+    @Test func importedZeroSurvivesAChangeOfDayAndNote() throws {
+        let wallets = Wallets()
+        let snapshot = wallets.snapshot
+        let stored = try #require(snapshot.entry(wallets.zeroCreditID))
+        var form = EntryForm(editing: stored, in: snapshot)
+        #expect(form.needsCounterAmount(in: snapshot))
+        #expect(form.amount.value?.text == "2")
+        #expect(form.counterAmount.value == .zero)
+        form.day = day("2024-03-05")
+        form.note = "returned"
+        #expect(form.problem(in: snapshot) == nil)
+        let resolved = try snapshot.resolve(try form.draft(in: snapshot), replacing: stored)
+        #expect(resolved.postings == stored.postings)
+        #expect(resolved.day == day("2024-03-05"))
+        #expect(resolved.note == "returned")
+
+        // A new sent amount is a new movement, and nothing is received yet.
+        form.press(.digit(3), in: snapshot)
+        #expect(form.problem(in: snapshot) == "Enter the amount the other account receives.")
+
+        // The same for an expense of zero.
+        let expense = try #require(snapshot.entry(wallets.zeroExpenseID))
+        var expenseForm = EntryForm(editing: expense, in: snapshot)
+        #expect(expenseForm.amount.display == "0")
+        expenseForm.note = "sample"
+        #expect(try snapshot.resolve(try expenseForm.draft(in: snapshot), replacing: expense).postings == expense.postings)
+        expenseForm.choose(account: wallets.spareDollars.id, in: snapshot)
+        #expect(expenseForm.problem(in: snapshot) == "Enter an amount greater than zero.")
+
+        // A zero typed into a new entry is still refused.
+        var new = EntryForm(kind: .expense, snapshot: snapshot, today: day("2024-03-05"), categoryID: wallets.food.id)
+        new.press(.digit(0), in: snapshot)
+        #expect(new.problem(in: snapshot) == "Enter an amount greater than zero.")
+    }
+
+    @Test func archivedAccountKeepsItsEntriesAndTakesNoNewOnes() throws {
+        let wallets = Wallets()
+        let snapshot = wallets.snapshot
+        let stored = try #require(snapshot.entry(wallets.archivedExpenseID))
+        var draft = EntryDraft(
+            kind: .expense, day: day("2024-03-01"), accountID: wallets.closed.id, amount: amount("4"),
+            categoryID: wallets.food.id
+        )
+        #expect(throws: LedgerError.accountArchived) { try snapshot.resolve(draft) }
+        #expect(throws: LedgerError.accountArchived) {
+            try snapshot.resolve(EntryDraft(
+                kind: .transfer, day: day("2024-03-01"), accountID: wallets.dollars.id, amount: amount("4"),
+                counterAccountID: wallets.closed.id
+            ))
+        }
+        #expect(throws: LedgerError.accountArchived) {
+            try snapshot.resolve(EntryDraft(kind: .adjustment, day: day("2024-03-01"), accountID: wallets.closed.id, amount: amount("4")))
+        }
+        // An entry from before can change its amount, day, and note, and can leave.
+        #expect(try snapshot.resolve(draft, replacing: stored).postings.map(\.amount.text) == ["-4"])
+        draft.accountID = wallets.dollars.id
+        #expect(try snapshot.resolve(draft, replacing: stored).postings.map(\.accountID) == [wallets.dollars.id])
+        // An entry from elsewhere cannot move in.
+        let elsewhere = try #require(snapshot.entry(wallets.zeroExpenseID))
+        draft.accountID = wallets.closed.id
+        #expect(throws: LedgerError.accountArchived) { try snapshot.resolve(draft, replacing: elsewhere) }
+    }
+
+    @Test func sameCurrencyTransferUsesOneAmount() throws {
+        let jars = Jars()
+        let snapshot = jars.snapshot
+        var form = EntryForm(
+            kind: .transfer, snapshot: snapshot, today: sample.today, accountID: jars.first.id,
+            counterAccountID: jars.third.id
+        )
+        #expect(!form.needsCounterAmount(in: snapshot))
+        form.activeField = .counterAmount
+        form.press(.digit(4), in: snapshot)
+        #expect(form.activeField == .amount)
+        #expect(try form.draft(in: snapshot).amount.text == "4")
+        #expect(try form.draft(in: snapshot).counterAmount == nil)
+    }
+
+    @Test func reversingASameCurrencyTransferKeepsItsAmount() throws {
+        let jars = Jars()
+        let snapshot = jars.snapshot
+        var form = EntryForm(
+            kind: .transfer, snapshot: snapshot, today: sample.today, accountID: jars.first.id,
+            counterAccountID: jars.third.id
+        )
+        form.press(.digit(5), in: snapshot)
+        form.swapAccounts(in: snapshot)
+        #expect(form.accountID == jars.third.id)
+        #expect(form.counterAccountID == jars.first.id)
+        #expect(form.amount.value?.text == "5")
+        #expect(try form.draft(in: snapshot).amount.text == "5")
+
+        // An edited transfer loads both sides. A retyped amount survives the swap, and the
+        // amount it replaced does not come back.
+        var editing = EntryForm(editing: try #require(snapshot.entry(jars.evenTransferID)), in: snapshot)
+        #expect(!editing.needsCounterAmount(in: snapshot))
+        editing.press(.digit(7), in: snapshot)
+        editing.swapAccounts(in: snapshot)
+        let reversed = try editing.draft(in: snapshot)
+        #expect(reversed.accountID == jars.third.id)
+        #expect(reversed.amount.text == "7")
+        #expect(reversed.counterAmount == nil)
+    }
+
+    @Test func transferWithTwoAmountsInOneCurrencyShowsAndKeepsBoth() throws {
+        let jars = Jars()
+        let snapshot = jars.snapshot
+        let stored = try #require(snapshot.entry(jars.splitTransferID))
+        var form = EntryForm(editing: stored, in: snapshot)
+        #expect(form.needsCounterAmount(in: snapshot))
+        #expect(form.amount.value?.text == "10")
+        #expect(form.counterAmount.value?.text == "9")
+
+        // Saving with only the note changed leaves both postings as they were.
+        form.note = "fee taken"
+        let draft = try form.draft(in: snapshot)
+        #expect(draft.counterAmount?.text == "9")
+        #expect(try snapshot.resolve(draft, replacing: stored).postings == stored.postings)
+
+        // The same holds for a caller that sends no second amount.
+        var bare = draft
+        bare.counterAmount = nil
+        #expect(try snapshot.resolve(bare, replacing: stored).postings == stored.postings)
+        // A changed amount is a new movement, credited in full.
+        bare.amount = amount("20")
+        #expect(try snapshot.resolve(bare, replacing: stored).postings.map(\.amount.text) == ["-20", "20"])
+
+        // Reversed, each side keeps its own amount. Sent elsewhere, one amount is enough.
+        form.swapAccounts(in: snapshot)
+        #expect(form.amount.value?.text == "9")
+        #expect(form.counterAmount.value?.text == "10")
+        form.choose(account: jars.third.id, in: snapshot)
+        #expect(form.accountID == jars.third.id)
+        #expect(!form.needsCounterAmount(in: snapshot))
+    }
+
+    @Test func pickerChoiceKeepsTransferAccountsDistinct() throws {
+        let snapshot = sample.snapshot
+        // The Transactions tab starts on the starred account. Choosing it as the destination
+        // moves the source to another account, as it does for a preset destination.
+        var form = EntryForm(kind: .expense, snapshot: snapshot, today: sample.today)
+        #expect(form.accountID == sample.envelope.id)
+        form.choose(counterAccount: sample.envelope.id, in: snapshot)
+        #expect(form.kind == .transfer)
+        #expect(form.accountID == sample.pocket.id)
+        #expect(form.counterAccountID == sample.envelope.id)
+        form.choose(counterAccount: sample.envelope.id, in: snapshot)
+        #expect(form.accountID == sample.pocket.id)
+
+        form.choose(category: sample.pay)
+        #expect(form.kind == .income)
+        #expect(form.categoryID == sample.pay.id)
+        #expect(form.counterAccountID == nil)
+
+        #expect(EntryForm.transferDestinations(in: snapshot, from: nil).map(\.id)
+            == [sample.envelope.id, sample.pocket.id])
+        #expect(EntryForm.transferDestinations(in: snapshot, from: sample.envelope.id).map(\.id)
+            == [sample.pocket.id])
+
+        // One account cannot receive a transfer from itself.
+        let single = LedgerSnapshot(ledgerID: UUID(), reportingCurrency: "USD", accounts: [sample.envelope, sample.closed])
+        #expect(EntryForm.transferDestinations(in: single, from: nil).isEmpty)
+        #expect(EntryForm.transferDestinations(in: single, from: sample.envelope.id).isEmpty)
+        #expect(EntryForm.transferDestinations(in: single, from: sample.closed.id).map(\.id) == [sample.envelope.id])
+    }
+
+    @Test func archivedAccountIsNotPreselected() {
+        let snapshot = sample.snapshot
+        // An archived scope is for browsing. A new entry falls back to the starred account.
+        #expect(snapshot.entryAccountID(in: .account(sample.closed.id)) == nil)
+        #expect(snapshot.entryAccountID(in: .account(sample.pocket.id)) == sample.pocket.id)
+        #expect(snapshot.entryAccountID(in: .all) == nil)
+        #expect(snapshot.entryAccountID(in: .account(UUID())) == nil)
+
+        let expense = EntryForm(
+            kind: .expense, snapshot: snapshot, today: sample.today, accountID: sample.closed.id,
+            categoryID: sample.books.id
+        )
+        #expect(expense.accountID == sample.envelope.id)
+        let transfer = EntryForm(
+            kind: .transfer, snapshot: snapshot, today: sample.today, accountID: sample.pocket.id,
+            counterAccountID: sample.closed.id
+        )
+        #expect(transfer.accountID == sample.pocket.id)
+        #expect(transfer.counterAccountID == nil)
+    }
+
+    @Test func editingKeepsAnUntouchedAmountExact() throws {
+        let snapshot = sample.snapshot
+        let expense = try #require(snapshot.entries.first { $0.kind == .expense })
+        var form = EntryForm(editing: expense, in: snapshot)
+        #expect(!form.isNew)
+        #expect(form.amount.display == "3")
+        form.note = "Hardback"
+        let draft = try form.draft(in: snapshot)
+        #expect(draft.amount == amount("3"))
+        // The booked value survives an edit that leaves the movement alone.
+        #expect(try snapshot.resolve(draft, replacing: expense).reportingAmount.text == "-4.5")
+
+        let transfer = try #require(snapshot.entries.first { $0.kind == .transfer })
+        let transferForm = EntryForm(editing: transfer, in: snapshot)
+        #expect(transferForm.counterAccountID == sample.pocket.id)
+        #expect(transferForm.amount.value?.text == "10")
+        #expect(transferForm.counterAmount.value?.text == "8")
+
+        let adjustment = try #require(snapshot.entries.first { $0.kind == .adjustment })
+        var adjustmentForm = EntryForm(editing: adjustment, in: snapshot)
+        #expect(!adjustmentForm.isAmountEditable)
+        adjustmentForm.press(.digit(9), in: snapshot)
+        #expect(try adjustmentForm.draft(in: snapshot).amount.text == "-0.25")
+    }
+
+    /// The form holds what the entry was when it opened. When the entry has been saved again
+    /// since, a note-only edit would put the earlier amount back.
+    @Test func editIsRefusedOnceTheEntryHasBeenSavedAgain() throws {
+        let snapshot = sample.snapshot
+        let expense = try #require(snapshot.entries.first { $0.kind == .expense })
+        func ledger(_ entries: [Entry]) -> LedgerSnapshot {
+            LedgerSnapshot(
+                ledgerID: snapshot.ledgerID, reportingCurrency: snapshot.reportingCurrency,
+                accounts: snapshot.accounts, categories: snapshot.categories, entries: entries,
+                openings: snapshot.openings, reportingOpening: snapshot.reportingOpening, rates: snapshot.rates,
+                changeSequence: snapshot.changeSequence + 1
+            )
+        }
+        var form = EntryForm(editing: expense, in: snapshot)
+        #expect(form.entryRevision == expense.revision)
+        form.note = "Hardback"
+        #expect(try form.draft(in: snapshot).amount == amount("3"))
+
+        // Another writer made it 18 EUR. The form still holds 3.
+        var raised = expense
+        raised.postings = [Posting(accountID: expense.accountID, amount: amount("-18"))]
+        raised.reportingAmount = amount("-22.5")
+        raised.revision = expense.revision + 1
+        let newer = ledger(snapshot.entries.map { $0.id == expense.id ? raised : $0 })
+        #expect(throws: LedgerError.entryChanged) { try form.draft(in: newer) }
+        #expect(form.problem(in: newer) == LedgerError.entryChanged.errorDescription)
+
+        // Opened on the entry as it is now, the same note is saved beside the 18.
+        var reopened = EntryForm(editing: raised, in: newer)
+        #expect(reopened.entryRevision == raised.revision)
+        reopened.note = "Hardback"
+        #expect(try reopened.draft(in: newer).amount == amount("18"))
+
+        // An entry that is gone is not saved as a new one.
+        let without = ledger(snapshot.entries.filter { $0.id != expense.id })
+        #expect(throws: LedgerError.unknownEntry) { try form.draft(in: without) }
+        #expect(form.problem(in: without) == LedgerError.unknownEntry.errorDescription)
+
+        #expect(EntryForm(kind: .expense, snapshot: snapshot, today: sample.today).entryRevision == nil)
+    }
+
+    /// While no movement is saved another writer can change the default currency. An unrelated
+    /// command then refreshed the app, and a pending EUR expense typed to be valued in dollars
+    /// was saved valued in yen, without the refusal a direct Save got.
+    @Test func typedAmountIsNotValuedInAnotherDefaultCurrency() throws {
+        let euros = Account(id: UUID(), name: "Euros", currency: "EUR", icon: "bag", color: "green", position: 0, isDefault: true)
+        let dollars = Account(id: UUID(), name: "Dollars", currency: "USD", icon: "bag", color: "blue", position: 1)
+        let spare = Account(id: UUID(), name: "Spare dollars", currency: "USD", icon: "bag", color: "teal", position: 2)
+        let food = LedgerCore.Category(id: UUID(), kind: .expense, name: "Food", icon: "cart", color: "sky", position: 0)
+        let ledgerID = UUID()
+        func ledger(_ reporting: String, _ change: Int) -> LedgerSnapshot {
+            // Every currency has a rate, so a missing one is not what stops a save below.
+            LedgerSnapshot(
+                ledgerID: ledgerID, reportingCurrency: reporting, accounts: [euros, dollars, spare], categories: [food],
+                rates: ["EUR", "USD"].filter { $0 != reporting }.map {
+                    Rate(currency: $0, day: day("2024-03-01"), value: amount("1.5"))
+                },
+                changeSequence: change
+            )
+        }
+        let before = ledger("USD", 4)
+        let after = ledger("JPY", 6)
+        // `#expect` cannot call a mutating method, so the answer is taken first.
+        var dropped: Bool
+
+        var form = EntryForm(kind: .expense, snapshot: before, today: sample.today, categoryID: food.id)
+        form.press(.digit(5), in: before)
+        #expect(try form.draft(in: before).amount == Amount(5))
+        #expect(!form.hasStaleAmounts(in: before))
+
+        // The account still reads in euros. What changed is the currency the 5 is valued in.
+        #expect(form.currency(in: after) == "EUR")
+        #expect(form.hasStaleAmounts(in: after))
+        #expect(throws: LedgerError.currencyChanged) { try form.draft(in: after) }
+        #expect(form.problem(in: after) == LedgerError.currencyChanged.errorDescription)
+
+        // The screen empties the amount once and says so. A new one is saved.
+        var shown = form
+        dropped = shown.dropStaleAmounts(in: after)
+        #expect(dropped)
+        #expect(shown.amount.isEmpty)
+        dropped = shown.dropStaleAmounts(in: after)
+        #expect(!dropped)
+        shown.press(.digit(6), in: after)
+        #expect(try shown.draft(in: after).amount == Amount(6))
+        // A key pressed before the screen caught up starts a new amount as well.
+        form.press(.digit(2), in: after)
+        #expect(try form.draft(in: after).amount == Amount(2))
+
+        // An empty form has nothing to lose and simply follows.
+        var empty = EntryForm(kind: .expense, snapshot: before, today: sample.today, categoryID: food.id)
+        dropped = empty.dropStaleAmounts(in: after)
+        #expect(!dropped)
+        empty.press(.digit(1), in: after)
+        #expect(try empty.draft(in: after).amount == Amount(1))
+
+        // Neither leg of a transfer is valued, so its amount stays through the change.
+        var transfer = EntryForm(
+            kind: .transfer, snapshot: before, today: sample.today, accountID: dollars.id, counterAccountID: spare.id
+        )
+        transfer.press(.digit(7), in: before)
+        #expect(!transfer.hasStaleAmounts(in: after))
+        dropped = transfer.dropStaleAmounts(in: after)
+        #expect(!dropped)
+        #expect(try transfer.draft(in: after).amount == Amount(7))
+        // Turned into an expense, the same 7 would be valued after all, and is refused.
+        transfer.choose(category: food)
+        #expect(transfer.hasStaleAmounts(in: after))
+        #expect(throws: LedgerError.currencyChanged) { try transfer.draft(in: after) }
+        dropped = transfer.dropStaleAmounts(in: after)
+        #expect(dropped)
+
+        // A Save the ledger refused empties the form and brings it up to date.
+        var refused = EntryForm(kind: .expense, snapshot: before, today: sample.today, categoryID: food.id)
+        refused.press(.digit(9), in: before)
+        refused.clearAmounts(in: after)
+        #expect(!refused.hasStaleAmounts(in: after))
+        refused.press(.digit(3), in: after)
+        #expect(try refused.draft(in: after).amount == Amount(3))
+    }
+
+    /// An entry filed under a subcategory that was archived later opened showing only the
+    /// parent, while Save quietly kept the hidden subcategory.
+    @Test func archivedSubcategoryStaysWithTheEntryFiledUnderIt() throws {
+        let tin = Account(id: UUID(), name: "Tin", currency: "USD", icon: "bag", color: "green", position: 0, isDefault: true)
+        func category(_ name: String, _ position: Int, parent: UUID? = nil, archived: Bool = false) -> LedgerCore.Category {
+            LedgerCore.Category(
+                id: UUID(), kind: .expense, parentID: parent, name: name, icon: "book", color: "sky",
+                position: position, isArchived: archived
+            )
+        }
+        let books = category("Books", 0)
+        let print = category("Print", 1, parent: books.id, archived: true)
+        let pocket = category("Pocket", 2, parent: books.id)
+        let audio = category("Audio", 3, parent: books.id, archived: true)
+        let travel = category("Travel", 4)
+        func expense(_ sequence: Int, in category: LedgerCore.Category) -> Entry {
+            Entry(
+                id: UUID(), day: day("2024-03-02"), sequence: sequence, kind: .expense,
+                postings: [Posting(accountID: tin.id, amount: amount("-3"))], categoryID: category.id,
+                reportingAmount: amount("-3")
+            )
+        }
+        let filed = expense(1, in: print)
+        let other = expense(0, in: pocket)
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [tin],
+            categories: [books, print, pocket, audio, travel], entries: [filed, other]
+        )
+
+        // The entry's own archived subcategory is shown with the active ones, in their order.
+        var form = EntryForm(editing: filed, in: snapshot)
+        #expect(form.subcategoryChoices(in: snapshot).map(\.name) == ["Print", "Pocket"])
+        #expect(try form.draft(in: snapshot).categoryID == print.id)
+        // Moved to the parent or to a sibling, the entry can still be put back.
+        form.categoryID = books.id
+        #expect(form.subcategoryChoices(in: snapshot).map(\.name) == ["Print", "Pocket"])
+        form.categoryID = pocket.id
+        #expect(form.subcategoryChoices(in: snapshot).map(\.name) == ["Print", "Pocket"])
+        // Under another category there is nothing of the old one to offer.
+        form.choose(category: travel)
+        #expect(form.subcategoryChoices(in: snapshot).isEmpty)
+
+        // An entry filed elsewhere and a new entry are offered the active subcategories only.
+        #expect(EntryForm(editing: other, in: snapshot).subcategoryChoices(in: snapshot).map(\.name) == ["Pocket"])
+        let new = EntryForm(kind: .expense, snapshot: snapshot, today: sample.today, categoryID: books.id)
+        #expect(new.subcategoryChoices(in: snapshot).map(\.name) == ["Pocket"])
+        // A transfer has no category.
+        #expect(EntryForm(kind: .transfer, snapshot: snapshot, today: sample.today).subcategoryChoices(in: snapshot).isEmpty)
+    }
+
+    @Test func newTransferAvoidsPickingTheSameAccountTwice() {
+        let form = EntryForm(
+            kind: .transfer, snapshot: sample.snapshot, today: sample.today,
+            counterAccountID: sample.envelope.id
+        )
+        #expect(form.accountID == sample.pocket.id)
+        #expect(form.counterAccountID == sample.envelope.id)
+    }
+}
+
+/// Three active USD accounts with two stored transfers from the first to the second: one that
+/// credits what it debits, and one that debits 10 and credits 9, as an import can.
+private struct Jars {
+    let first = Account(id: UUID(), name: "First jar", currency: "USD", icon: "bag", color: "green", position: 0, isDefault: true)
+    let second = Account(id: UUID(), name: "Second jar", currency: "USD", icon: "bag", color: "blue", position: 1)
+    let third = Account(id: UUID(), name: "Third jar", currency: "USD", icon: "bag", color: "teal", position: 2)
+    let evenTransferID = UUID()
+    let splitTransferID = UUID()
+    private let ledgerID = UUID()
+
+    var snapshot: LedgerSnapshot {
+        LedgerSnapshot(
+            ledgerID: ledgerID, reportingCurrency: "USD", accounts: [first, second, third],
+            entries: [
+                Entry(
+                    id: splitTransferID, day: day("2024-03-02"), sequence: 1, kind: .transfer,
+                    postings: [Posting(accountID: first.id, amount: amount("-10")), Posting(accountID: second.id, amount: amount("9"))],
+                    reportingAmount: .zero
+                ),
+                Entry(
+                    id: evenTransferID, day: day("2024-03-02"), sequence: 0, kind: .transfer,
+                    postings: [Posting(accountID: first.id, amount: amount("-10")), Posting(accountID: third.id, amount: amount("10"))],
+                    reportingAmount: .zero
+                ),
+            ]
+        )
+    }
+}
+
+/// Dollar and yen accounts with entries an import can leave behind: an even dollar transfer,
+/// a transfer that debits 2 and credits nothing, an expense of zero, and an expense on an
+/// account that has since been archived.
+private struct Wallets {
+    let dollars = Account(id: UUID(), name: "Dollars", currency: "USD", icon: "bag", color: "green", position: 0, isDefault: true)
+    let spareDollars = Account(id: UUID(), name: "Spare dollars", currency: "USD", icon: "bag", color: "blue", position: 1)
+    let yen = Account(id: UUID(), name: "Yen", currency: "JPY", icon: "bag", color: "teal", position: 2)
+    let spareYen = Account(id: UUID(), name: "Spare yen", currency: "JPY", icon: "bag", color: "red", position: 3)
+    let closed = Account(id: UUID(), name: "Old tin", currency: "USD", icon: "bag", color: "gray", position: 4, isArchived: true)
+    let food = LedgerCore.Category(id: UUID(), kind: .expense, name: "Food", icon: "cart", color: "sky", position: 0)
+    let transferID = UUID()
+    let zeroCreditID = UUID()
+    let zeroExpenseID = UUID()
+    let archivedExpenseID = UUID()
+    private let ledgerID = UUID()
+
+    var snapshot: LedgerSnapshot {
+        LedgerSnapshot(
+            ledgerID: ledgerID, reportingCurrency: "USD",
+            accounts: [dollars, spareDollars, yen, spareYen, closed], categories: [food],
+            entries: [
+                Entry(
+                    id: transferID, day: day("2024-03-02"), sequence: 3, kind: .transfer,
+                    postings: [Posting(accountID: dollars.id, amount: amount("-5")), Posting(accountID: spareDollars.id, amount: amount("5"))],
+                    reportingAmount: .zero
+                ),
+                Entry(
+                    id: zeroCreditID, day: day("2024-03-02"), sequence: 2, kind: .transfer,
+                    postings: [Posting(accountID: dollars.id, amount: amount("-2")), Posting(accountID: spareDollars.id, amount: .zero)],
+                    reportingAmount: .zero
+                ),
+                Entry(
+                    id: zeroExpenseID, day: day("2024-03-02"), sequence: 1, kind: .expense,
+                    postings: [Posting(accountID: dollars.id, amount: .zero)], categoryID: food.id,
+                    reportingAmount: .zero
+                ),
+                Entry(
+                    id: archivedExpenseID, day: day("2024-03-02"), sequence: 0, kind: .expense,
+                    postings: [Posting(accountID: closed.id, amount: amount("-3"))], categoryID: food.id,
+                    reportingAmount: amount("-3")
+                ),
+            ],
+            rates: [Rate(currency: "JPY", day: day("2024-03-01"), value: amount("0.0067"))]
+        )
+    }
+
+    /// The same ledger after another writer changed one account's currency.
+    func snapshot(moving accountID: UUID, to currency: String) -> LedgerSnapshot {
+        let base = snapshot
+        return LedgerSnapshot(
+            ledgerID: base.ledgerID, reportingCurrency: base.reportingCurrency,
+            accounts: base.accounts.map { account in
+                var account = account
+                if account.id == accountID {
+                    account.currency = currency
+                }
+                return account
+            },
+            categories: base.categories, entries: base.entries, rates: base.rates,
+            changeSequence: base.changeSequence + 1
+        )
+    }
+}
+
+@Suite struct BalanceFormTests {
+    /// 100 today and an expense of 10 dated two days ahead.
+    private func ledger() -> (snapshot: LedgerSnapshot, accountID: UUID) {
+        let account = Account(id: UUID(), name: "Envelope", currency: "USD", icon: "banknote", color: "green", position: 0)
+        let food = LedgerCore.Category(id: UUID(), kind: .expense, name: "Food", icon: "cart", color: "sky", position: 0)
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [account], categories: [food],
+            entries: [
+                Entry(
+                    id: UUID(), day: day("2024-03-04"), sequence: 0, kind: .expense,
+                    postings: [Posting(accountID: account.id, amount: amount("-10"))], categoryID: food.id,
+                    reportingAmount: amount("-10")
+                ),
+                Entry(
+                    id: UUID(), day: day("2024-03-01"), sequence: 0, kind: .adjustment,
+                    postings: [Posting(accountID: account.id, amount: amount("100.5"))],
+                    reportingAmount: amount("100.5"), origin: .manual
+                ),
+            ]
+        )
+        return (snapshot, account.id)
+    }
+
+    @Test func startsAtTheBalanceThroughTheChosenDay() {
+        let (snapshot, accountID) = ledger()
+        var form = BalanceForm(accountID: accountID, day: day("2024-03-02"), snapshot: snapshot)
+        // The later expense is not part of the balance on this day, so saving the field as it
+        // opens leaves nothing to adjust.
+        #expect(form.text == "100,5")
+        #expect(form.target == snapshot.balance(of: accountID, through: day("2024-03-02")))
+
+        // An untouched field follows the day.
+        form.setDay(day("2024-03-04"), in: snapshot)
+        #expect(form.text == "90,5")
+        #expect(form.day == day("2024-03-04"))
+        form.setDay(day("2024-02-28"), in: snapshot)
+        #expect(form.text == "0")
+    }
+
+    @Test func keepsWhatWasTypedWhenTheDayChanges() {
+        let (snapshot, accountID) = ledger()
+        var form = BalanceForm(accountID: accountID, day: day("2024-03-02"), snapshot: snapshot)
+        form.text = "120"
+        form.setDay(day("2024-03-04"), in: snapshot)
+        #expect(form.text == "120")
+        #expect(form.target == amount("120"))
+        form.text = "1\u{00A0}250,75"
+        #expect(form.target == amount("1250.75"))
+        form.text = "\u{2212}3,5"
+        #expect(form.target == amount("-3.5"))
+        form.text = "abc"
+        #expect(form.target == nil)
+    }
+
+    @Test func matchingAPrefillDoesNotUndoAnExplicitEdit() {
+        let (snapshot, accountID) = ledger()
+        var form = BalanceForm(accountID: accountID, day: day("2024-03-04"), snapshot: snapshot)
+        #expect(form.text == "90,5")
+        form.text = "100,5"
+        form.setDay(day("2024-03-01"), in: snapshot)
+        #expect(form.target == snapshot.balance(of: accountID, through: form.day))
+        form.setDay(day("2024-02-28"), in: snapshot)
+        #expect(form.target == amount("100.5"))
+
+        var same = BalanceForm(accountID: accountID, day: day("2024-03-04"), snapshot: snapshot)
+        same.text = "90,5"
+        same.setDay(day("2024-03-01"), in: snapshot)
+        #expect(same.target == amount("90.5"))
+    }
+}

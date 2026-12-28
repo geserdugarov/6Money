@@ -1,0 +1,586 @@
+import Foundation
+import LedgerCore
+
+/// The amount keypad: digits plus a four-function calculator.
+///
+/// A chain of operations is worked out exactly. Its result so far is carried as a fraction,
+/// so a division loses nothing: `1 ÷ 3 × 3` comes back to 1, `1,23 × 0,5 × 2` to 1,23, and
+/// `1 ÷ 12 × 1,5` is the 0,125 that rounds to 0,13. The amount is rounded once, when the chain
+/// ends: at the equals key, at Save, or when the last operation is erased. It then has two
+/// fraction digits, or as many as the stored amount the chain started from.
+public struct Keypad: Sendable, Equatable {
+    public enum Operation: String, Sendable, CaseIterable {
+        case add = "+"
+        case subtract = "\u{2212}"
+        case multiply = "\u{00D7}"
+        case divide = "\u{00F7}"
+    }
+
+    public enum Key: Sendable, Equatable {
+        case digit(Int)
+        case decimal
+        case backspace
+        case clear
+        case operation(Operation)
+        case equals
+    }
+
+    public static let maxIntegerDigits = 12
+    public static let maxFractionDigits = 2
+
+    // Operands are plain digits with `.` as the separator. `left` can carry a minus after a result.
+    private var left = ""
+    private var operation: Operation?
+    private var right = ""
+    /// True while `left` holds a loaded or computed value, which the next digit replaces.
+    private var leftIsResult = false
+    /// The exact result of the operations so far, while another operation follows it.
+    /// `left` then holds it rounded, for the field. Nil whenever no operation is pending.
+    private var carry: Exact?
+    /// How many fraction digits the result of the current chain keeps.
+    private var resultScale = Keypad.maxFractionDigits
+
+    public init() {}
+
+    /// Starts from a stored amount. It stays exact until a key replaces it.
+    public init(amount: Amount) {
+        left = amount.text
+        leftIsResult = true
+    }
+
+    public var isEmpty: Bool { left.isEmpty }
+
+    /// True when an operation is waiting for the equals key.
+    public var hasPendingOperation: Bool { operation != nil }
+
+    /// The amount entered so far, with a pending operation applied and rounded as Save takes it.
+    public var value: Amount? {
+        guard let shown = Keypad.operand(left) else { return nil }
+        guard let operation, let second = Keypad.operand(right) else { return shown }
+        return (carry ?? Exact(shown)).applying(operation, second).flatMap(settled)
+    }
+
+    /// What the amount field shows: `1 250,5 + 30`.
+    public var display: String {
+        guard !left.isEmpty else { return "0" }
+        var text = Keypad.formatted(left)
+        if let operation {
+            text += " \(operation.rawValue)"
+            if !right.isEmpty {
+                text += " " + Keypad.formatted(right)
+            }
+        }
+        return text
+    }
+
+    public mutating func press(_ key: Key) {
+        switch key {
+        case .digit(let digit):
+            guard (0...9).contains(digit) else { return }
+            if operation == nil {
+                if leftIsResult {
+                    left = ""
+                    leftIsResult = false
+                }
+                left = Keypad.appending(digit, to: left)
+            } else {
+                right = Keypad.appending(digit, to: right)
+            }
+
+        case .decimal:
+            if operation == nil {
+                if leftIsResult {
+                    left = ""
+                    leftIsResult = false
+                }
+                left = Keypad.appendingSeparator(to: left)
+            } else {
+                right = Keypad.appendingSeparator(to: right)
+            }
+
+        case .backspace:
+            if operation != nil {
+                if right.isEmpty {
+                    // Erasing the operation ends the chain at the amount the field shows.
+                    operation = nil
+                    carry = nil
+                } else {
+                    right.removeLast()
+                }
+            } else if !left.isEmpty {
+                leftIsResult = false
+                left.removeLast()
+                if left == "-" {
+                    left = ""
+                }
+            }
+
+        case .clear:
+            self = Keypad()
+
+        case .operation(let next):
+            guard let shown = Keypad.operand(left) else { return }
+            if let pending = operation, let second = Keypad.operand(right) {
+                // Another operation follows, so the result so far stays exact. The field
+                // shows it rounded.
+                guard let result = (carry ?? Exact(shown)).applying(pending, second),
+                      let rounded = settled(result) else { return }
+                carry = result
+                left = rounded.text
+                right = ""
+            } else if carry == nil {
+                // A new chain. Its result keeps the digits of the amount it starts from.
+                resultScale = min(
+                    max(Keypad.maxFractionDigits, shown.digitCounts.fraction), Amount.maxFractionDigits
+                )
+            }
+            operation = next
+            leftIsResult = false
+
+        case .equals:
+            guard let pending = operation else { return }
+            if right.isEmpty {
+                operation = nil
+                carry = nil
+            } else if let shown = Keypad.operand(left), let second = Keypad.operand(right),
+                      let result = (carry ?? Exact(shown)).applying(pending, second).flatMap(settled) {
+                left = result.text
+                right = ""
+                operation = nil
+                carry = nil
+                leftIsResult = true
+            }
+        }
+    }
+
+    /// A chain's result as a fraction of two exact amounts. Rounding a quotient before the
+    /// next operation can move the final cent, so nothing is divided until the chain ends.
+    private struct Exact: Sendable, Equatable {
+        var numerator: Amount
+        var denominator: Amount
+
+        init(_ amount: Amount) {
+            numerator = amount
+            denominator = .one
+        }
+
+        /// The result of one more operation. Nil for a division by zero.
+        func applying(_ operation: Operation, _ operand: Amount) -> Exact? {
+            var result = self
+            switch operation {
+            case .add: result.numerator += operand.multiplied(by: denominator)
+            case .subtract: result.numerator -= operand.multiplied(by: denominator)
+            case .multiply: result.numerator = numerator.multiplied(by: operand)
+            case .divide:
+                guard !operand.isZero else { return nil }
+                result.denominator = denominator.multiplied(by: operand)
+            }
+            return result
+        }
+    }
+
+    /// A result as the field shows it and Save takes it: the fraction divided out once and
+    /// rounded half away from zero to the chain's fraction digits. Nil when it does not fit
+    /// an amount.
+    private func settled(_ result: Exact) -> Amount? {
+        guard let rounded = result.numerator.divided(by: result.denominator, scale: resultScale),
+              rounded.isWithinInputBounds else { return nil }
+        return rounded
+    }
+
+    private static func operand(_ text: String) -> Amount? {
+        guard !text.isEmpty else { return nil }
+        return Amount(text: text.hasSuffix(".") ? String(text.dropLast()) : text)
+    }
+
+    private static func appending(_ digit: Int, to text: String) -> String {
+        if text == "0" { return "\(digit)" }
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count > 1 {
+            return parts[1].count < maxFractionDigits ? text + "\(digit)" : text
+        }
+        return text.count < maxIntegerDigits ? text + "\(digit)" : text
+    }
+
+    private static func appendingSeparator(to text: String) -> String {
+        if text.contains(".") { return text }
+        return text.isEmpty ? "0." : text + "."
+    }
+
+    private static func formatted(_ operand: String) -> String {
+        let negative = operand.hasPrefix("-")
+        let parts = operand.drop(while: { $0 == "-" }).split(separator: ".", omittingEmptySubsequences: false)
+        var text = ""
+        for (offset, character) in parts[0].enumerated() {
+            if offset > 0, (parts[0].count - offset) % 3 == 0 {
+                text += AmountFormat.groupSeparator
+            }
+            text.append(character)
+        }
+        if parts.count > 1 {
+            text += AmountFormat.decimalSeparator + parts[1]
+        }
+        return negative ? AmountFormat.minus + text : text
+    }
+}
+
+/// The state of the entry sheet between opening it and Save.
+public struct EntryForm: Sendable, Equatable {
+    public enum Field: Sendable, Equatable {
+        case amount
+        case counterAmount
+    }
+
+    /// The entry being edited, or nil for a new one.
+    public var entryID: UUID?
+    /// The revision that entry had when the form was filled in from it. Save sends it along,
+    /// and the ledger refuses the edit when the entry has been saved again since: the form
+    /// still holds the earlier amounts and would put them back.
+    public private(set) var entryRevision: Int?
+    public var kind: EntryKind
+    public var day: LedgerDay
+    /// Set through `choose(account:in:)`.
+    public private(set) var accountID: UUID?
+    public var categoryID: UUID?
+    /// Set through `choose(counterAccount:in:)`, which keeps the received amount in step.
+    public private(set) var counterAccountID: UUID?
+    public var amount: Keypad
+    /// What a transfer's destination receives, in that account's currency.
+    public var counterAmount: Keypad
+    public var note: String
+    public var activeField: Field = .amount
+    /// The signed amount of an adjustment being edited. Its size is fixed.
+    private var adjustmentAmount: Amount?
+    /// The currency each amount was typed or stored in. A keypad holds digits only, and the
+    /// account's currency is read from whichever snapshot is current. When that account no
+    /// longer reads in this currency, because another account was chosen or another writer
+    /// changed this one, the digits are not carried over: 5 USD never becomes 5 JPY.
+    private var amountCurrency: String?
+    private var counterAmountCurrency: String?
+    /// The default currency when the amount was typed or stored. Income, an expense and an
+    /// adjustment are valued in it as they are saved. When another writer changes it, the
+    /// amount was entered for a valuation that no longer applies and is not carried over. A
+    /// transfer is not valued, so its amounts stay, and this keeps the earlier currency
+    /// until the form holds an amount that is.
+    private var reportingCurrency: String
+
+    /// A new entry. The starred account is preselected unless an active one is given. New
+    /// entries leave archived accounts out, so an archived preset is dropped.
+    public init(
+        kind: EntryKind, snapshot: LedgerSnapshot, today: LedgerDay, accountID: UUID? = nil,
+        categoryID: UUID? = nil, counterAccountID: UUID? = nil
+    ) {
+        func active(_ id: UUID?) -> UUID? {
+            id.flatMap(snapshot.account).flatMap { $0.isArchived ? nil : $0.id }
+        }
+        self.kind = kind
+        self.day = today
+        self.accountID = active(accountID) ?? snapshot.defaultAccount?.id ?? snapshot.activeAccounts.first?.id
+        self.categoryID = categoryID
+        self.counterAccountID = active(counterAccountID)
+        self.amount = Keypad()
+        self.counterAmount = Keypad()
+        self.note = ""
+        reportingCurrency = snapshot.reportingCurrency
+        keepAccountsDistinct(in: snapshot)
+        amountCurrency = currency(in: snapshot)
+        counterAmountCurrency = counterCurrency(in: snapshot)
+    }
+
+    /// An existing entry opened for editing, with its amounts in the currencies its accounts
+    /// have in `snapshot`.
+    public init(editing entry: Entry, in snapshot: LedgerSnapshot) {
+        entryID = entry.id
+        entryRevision = entry.revision
+        reportingCurrency = snapshot.reportingCurrency
+        kind = entry.kind
+        day = entry.day
+        accountID = entry.accountID
+        categoryID = entry.categoryID
+        counterAccountID = entry.counterPosting?.accountID
+        amount = Keypad(amount: entry.postings[0].amount.magnitude)
+        counterAmount = entry.counterPosting.map { Keypad(amount: $0.amount.magnitude) } ?? Keypad()
+        note = entry.note
+        adjustmentAmount = entry.kind == .adjustment ? entry.postings[0].amount : nil
+        amountCurrency = currency(in: snapshot)
+        counterAmountCurrency = counterCurrency(in: snapshot)
+    }
+
+    public var isNew: Bool { entryID == nil }
+
+    /// An adjustment keeps the difference it was posted with.
+    public var isAmountEditable: Bool { kind != .adjustment }
+
+    public func currency(in snapshot: LedgerSnapshot) -> String? {
+        accountID.flatMap(snapshot.account)?.currency
+    }
+
+    public func counterCurrency(in snapshot: LedgerSnapshot) -> String? {
+        counterAccountID.flatMap(snapshot.account)?.currency
+    }
+
+    /// True when the receiving side of a transfer has an amount of its own: the accounts
+    /// differ in currency, or the stored transfer being edited credits a different amount than
+    /// it debits and still runs between its two accounts. An import can hold such a transfer.
+    public func needsCounterAmount(in snapshot: LedgerSnapshot) -> Bool {
+        guard kind == .transfer, let from = currency(in: snapshot), let to = counterCurrency(in: snapshot) else {
+            return false
+        }
+        if from != to { return true }
+        guard let entry = entryID.flatMap(snapshot.entry), entry.kind == .transfer,
+              let received = entry.counterPosting else { return false }
+        let sameAccounts = Set([entry.accountID, received.accountID]) == Set([accountID, counterAccountID])
+        return sameAccounts && received.amount.magnitude != entry.postings[0].amount.magnitude
+    }
+
+    /// The picker chose a category: the entry becomes income or an expense in it.
+    public mutating func choose(category: LedgerCore.Category) {
+        kind = category.kind == .income ? .income : .expense
+        categoryID = category.id
+        counterAccountID = nil
+        counterAmount = Keypad()
+        counterAmountCurrency = nil
+        activeField = .amount
+    }
+
+    /// The account menu chose the entry's own account. Choosing a transfer's receiving
+    /// account swaps the two, each side keeping its amount.
+    public mutating func choose(account id: UUID, in snapshot: LedgerSnapshot) {
+        guard kind != .adjustment else { return }
+        if kind == .transfer, id == counterAccountID {
+            swapAccounts(in: snapshot)
+        } else {
+            setSource(id, in: snapshot)
+        }
+    }
+
+    /// A new source can reuse the keypad only when it has the currency the amount is in.
+    private mutating func setSource(_ id: UUID?, in snapshot: LedgerSnapshot) {
+        accountID = id
+        let currency = self.currency(in: snapshot)
+        if currency != amountCurrency {
+            amount = Keypad()
+            amountCurrency = currency
+            activeField = .amount
+        }
+    }
+
+    /// The picker chose a receiving account: the entry becomes a transfer to it. When that
+    /// account was the source, another active account takes its place.
+    ///
+    /// The received amount belongs to the currency it was entered or stored in. When the new
+    /// account receives another currency the amount is cleared, so 5 USD is never carried
+    /// over as 5 JPY, and the form asks for what the account receives.
+    public mutating func choose(counterAccount id: UUID, in snapshot: LedgerSnapshot) {
+        kind = .transfer
+        categoryID = nil
+        counterAccountID = id
+        keepAccountsDistinct(in: snapshot)
+        let currency = counterCurrency(in: snapshot)
+        if currency != counterAmountCurrency {
+            counterAmount = Keypad()
+            counterAmountCurrency = currency
+        }
+        activeField = .amount
+    }
+
+    /// The subcategory chips under the chosen category: its active subcategories, in their
+    /// order. While a stored entry is open, an archived subcategory that entry is filed under
+    /// is among them, so the form shows where the entry is and can put it back there. A new
+    /// entry is offered no archived subcategory.
+    public func subcategoryChoices(in snapshot: LedgerSnapshot) -> [LedgerCore.Category] {
+        guard kind == .income || kind == .expense,
+              let root = categoryID.flatMap(snapshot.rootCategory) else { return [] }
+        let stored = entryID.flatMap(snapshot.entry)?.categoryID
+        return snapshot.subcategories(of: root.id, includeArchived: true).filter {
+            !$0.isArchived || $0.id == stored
+        }
+    }
+
+    /// The accounts a transfer can go to: the active accounts other than its source. Empty
+    /// while no source is fixed and the ledger has fewer than two active accounts, when the
+    /// only choice would be a transfer from an account to itself.
+    public static func transferDestinations(in snapshot: LedgerSnapshot, from sourceID: UUID?) -> [Account] {
+        let active = snapshot.activeAccounts
+        if sourceID == nil, active.count < 2 { return [] }
+        return active.filter { $0.id != sourceID }
+    }
+
+    /// Moves the source to another active account when it is missing or matches the
+    /// receiving account.
+    private mutating func keepAccountsDistinct(in snapshot: LedgerSnapshot) {
+        guard let counterAccountID, accountID == nil || accountID == counterAccountID else { return }
+        setSource(snapshot.activeAccounts.first { $0.id != counterAccountID }?.id, in: snapshot)
+    }
+
+    /// True when an amount is still in a currency its account no longer has, or was entered
+    /// to be valued in a default currency the ledger no longer has. Such an amount cannot be
+    /// saved: the digits would be booked in the account's new currency, or valued in the new
+    /// default one without the refusal a ledger that had not been refreshed would give.
+    public func hasStaleAmounts(in snapshot: LedgerSnapshot) -> Bool {
+        if !amount.isEmpty, amountCurrency != currency(in: snapshot) { return true }
+        if kind == .transfer {
+            return !counterAmount.isEmpty && counterAmountCurrency != counterCurrency(in: snapshot)
+        }
+        return !amount.isEmpty && reportingCurrency != snapshot.reportingCurrency
+    }
+
+    /// Brings the form in line with a snapshot that replaced the one it was filled in
+    /// against, after any command, its own or another writer's. An amount whose account now
+    /// reads in another currency is emptied, and the fields take the currencies shown. So is
+    /// the amount of income or an expense when the default currency it would be valued in
+    /// has changed. Returns true when an amount was emptied, so the screen can say why.
+    ///
+    /// An adjustment's amount was never typed and cannot be typed again. It is left alone,
+    /// and `draft(in:)` keeps refusing it.
+    @discardableResult
+    public mutating func dropStaleAmounts(in snapshot: LedgerSnapshot) -> Bool {
+        guard isAmountEditable else { return false }
+        var dropped = false
+        let currency = self.currency(in: snapshot)
+        if currency != amountCurrency {
+            dropped = !amount.isEmpty
+            amount = Keypad()
+            amountCurrency = currency
+        }
+        let counterCurrency = self.counterCurrency(in: snapshot)
+        if counterCurrency != counterAmountCurrency {
+            dropped = dropped || (kind == .transfer && !counterAmount.isEmpty)
+            counterAmount = Keypad()
+            counterAmountCurrency = counterCurrency
+        }
+        if kind != .transfer, snapshot.reportingCurrency != reportingCurrency {
+            dropped = dropped || !amount.isEmpty
+            amount = Keypad()
+            reportingCurrency = snapshot.reportingCurrency
+        }
+        if dropped {
+            activeField = .amount
+        }
+        return dropped
+    }
+
+    /// Empties both amounts, for a Save the ledger refused because a currency changed. The
+    /// fields then take the currencies `snapshot` shows.
+    public mutating func clearAmounts(in snapshot: LedgerSnapshot) {
+        guard isAmountEditable else { return }
+        amount = Keypad()
+        counterAmount = Keypad()
+        amountCurrency = currency(in: snapshot)
+        counterAmountCurrency = counterCurrency(in: snapshot)
+        reportingCurrency = snapshot.reportingCurrency
+        activeField = .amount
+    }
+
+    public mutating func press(_ key: Keypad.Key, in snapshot: LedgerSnapshot) {
+        guard isAmountEditable else { return }
+        // A key types into the currency on screen, never onto digits from another one.
+        dropStaleAmounts(in: snapshot)
+        if activeField == .counterAmount, needsCounterAmount(in: snapshot) {
+            counterAmount.press(key)
+        } else {
+            activeField = .amount
+            amount.press(key)
+        }
+    }
+
+    /// Swaps the two accounts of a transfer. The amounts trade places with them only when
+    /// each side has its own. A transfer with one amount keeps it.
+    public mutating func swapAccounts(in snapshot: LedgerSnapshot) {
+        guard kind == .transfer else { return }
+        let hasTwoAmounts = needsCounterAmount(in: snapshot)
+        (accountID, counterAccountID) = (counterAccountID, accountID)
+        if hasTwoAmounts {
+            (amount, counterAmount) = (counterAmount, amount)
+            (amountCurrency, counterAmountCurrency) = (counterAmountCurrency, amountCurrency)
+        }
+    }
+
+    /// The command payload for Save. Throws the first thing still missing. Whether an amount
+    /// is acceptable is the ledger's call: it wants more than zero for a new movement and
+    /// keeps a zero that an imported entry already holds. An amount entered in a currency
+    /// its account no longer has is refused here, whichever snapshot the caller passes.
+    ///
+    /// An edit is refused too once `snapshot` no longer holds the entry, or holds a later
+    /// revision of it than the form was filled in from. The ledger makes the same check
+    /// against the file when the command arrives.
+    public func draft(in snapshot: LedgerSnapshot) throws -> EntryDraft {
+        if let entryID {
+            guard let entry = snapshot.entry(entryID) else { throw LedgerError.unknownEntry }
+            guard entry.revision == entryRevision else { throw LedgerError.entryChanged }
+        }
+        guard let accountID else { throw LedgerError.unknownAccount }
+        guard !hasStaleAmounts(in: snapshot) else { throw LedgerError.currencyChanged }
+        var draft = EntryDraft(kind: kind, day: day, accountID: accountID, amount: .zero, note: note)
+        switch kind {
+        case .adjustment:
+            guard let adjustmentAmount else { throw LedgerError.nothingToAdjust }
+            draft.amount = adjustmentAmount
+        case .income, .expense:
+            guard let value = amount.value else { throw LedgerError.amountNotPositive }
+            guard let categoryID else { throw LedgerError.categoryRequired }
+            draft.amount = value
+            draft.categoryID = categoryID
+        case .transfer:
+            guard let value = amount.value else { throw LedgerError.amountNotPositive }
+            guard let counterAccountID else { throw LedgerError.unknownAccount }
+            draft.amount = value
+            draft.counterAccountID = counterAccountID
+            if needsCounterAmount(in: snapshot) {
+                guard let received = counterAmount.value else { throw LedgerError.counterAmountRequired }
+                draft.counterAmount = received
+            }
+        }
+        _ = try snapshot.resolve(draft, replacing: entryID.flatMap(snapshot.entry))
+        return draft
+    }
+
+    /// Why Save is unavailable, or nil when the form is complete.
+    public func problem(in snapshot: LedgerSnapshot) -> String? {
+        do {
+            _ = try draft(in: snapshot)
+            return nil
+        } catch let error as LedgerError {
+            if kind == .transfer, counterAccountID == nil { return "Choose the receiving account." }
+            return error.errorDescription
+        } catch {
+            return error.localizedDescription
+        }
+    }
+}
+
+/// The Balance sheet between opening it and Save: the balance read off the real account and
+/// the day it was true.
+public struct BalanceForm: Sendable, Equatable {
+    public let accountID: UUID
+    public private(set) var day: LedgerDay
+    /// What the field holds. It starts at the ledger's balance through `day`.
+    public var text: String {
+        get { editedText ?? prefilled }
+        set { editedText = newValue }
+    }
+    private var editedText: String?
+    private var prefilled: String
+
+    public init(accountID: UUID, day: LedgerDay, snapshot: LedgerSnapshot) {
+        self.accountID = accountID
+        self.day = day
+        prefilled = BalanceForm.fieldText(snapshot.balance(of: accountID, through: day))
+    }
+
+    /// Moves to another day. Saving posts the difference from the balance through that day,
+    /// so a field the user has not edited follows it, and saving it unchanged posts nothing.
+    public mutating func setDay(_ day: LedgerDay, in snapshot: LedgerSnapshot) {
+        self.day = day
+        if editedText == nil {
+            prefilled = BalanceForm.fieldText(snapshot.balance(of: accountID, through: day))
+        }
+    }
+
+    /// The typed balance, or nil while the field does not hold a number.
+    public var target: Amount? { Amount(typed: text) }
+
+    private static func fieldText(_ amount: Amount) -> String {
+        amount.text.replacingOccurrences(of: ".", with: AmountFormat.decimalSeparator)
+    }
+}

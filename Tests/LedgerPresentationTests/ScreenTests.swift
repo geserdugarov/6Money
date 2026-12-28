@@ -106,6 +106,7 @@ private let gap = "\u{00A0}"
         #expect(screen.subtotal == "180\(gap)$")
         #expect(HeaderModel(snapshot: snapshot, scope: .all, today: today).total == screen.subtotal)
         #expect(HeaderModel(snapshot: snapshot, scope: .account(account.id), today: today).total == screen.rows.first?.balance)
+        #expect(BalanceForm(accountID: account.id, day: today, snapshot: snapshot).target == Amount(90))
         #expect(AccountsScreen(snapshot: snapshot, today: tomorrow).subtotal == "540\(gap)$")
         #expect(snapshot.summary(of: .allTime, scope: .account(account.id), settings: sample.settings).ending == Amount(180))
     }
