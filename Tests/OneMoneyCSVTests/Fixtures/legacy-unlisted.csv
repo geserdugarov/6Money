@@ -1,0 +1,7 @@
+"DATE","TYPE","FROM ACCOUNT","TO ACCOUNT / TO CATEGORY","AMOUNT","CURRENCY","AMOUNT 2","CURRENCY 2","TAGS","NOTES"
+"03.05.2024","Transfer","Stage wallet","Loan box","15","USD","15","USD","",""
+"02.05.2024","Expense","Stage wallet","Props","5","USD","5","USD","",""
+,
+"NAME","BALANCE","CURRENCY"
+"Stage wallet","30","USD"
+,

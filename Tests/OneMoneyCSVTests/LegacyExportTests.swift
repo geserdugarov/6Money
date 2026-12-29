@@ -20,6 +20,16 @@ func fixtureText(_ name: String) throws -> String {
             == "3565c3d103fb8948683b33ccf4c7c3d8c8a9633c11196a5a64aa441f718c7b03")
         #expect(export.closings.map(\.name) == ["Pocket EUR", "Envelope USD"])
         #expect(export.closings.map(\.balance.text) == ["6", "10"])
+
+        let preview = ImportPlanner.preview(export)
+        #expect(preview.expenseCount == 2)
+        #expect(preview.incomeCount == 1)
+        #expect(preview.transferCount == 1)
+        #expect(preview.currencies == ["EUR", "USD"])
+        #expect(preview.proposedReportingCurrency == "USD")
+        #expect(preview.lastDay?.iso == "2024-03-02")
+        #expect(preview.firstDay?.iso == "2024-03-01")
+        #expect(ImportPlanner.requiredRates(export, reportingCurrency: "USD") == ["EUR"])
     }
 
     @Test func keepsQuotedContentAndFingerprintsCanonicalAmounts() throws {
@@ -96,6 +106,15 @@ func fixtureText(_ name: String) throws -> String {
         #expect(export.invalidRows.map(\.reason) == ["Expected 10 fields, found 3", "Expected 10 fields, found 3"])
         #expect(export.invalidRows.map(\.day) == [day("2024-02-06"), day("2024-02-04")])
         #expect(export.closings.map(\.name) == ["Wallet"])
+
+        // The cut row still shows that the file reaches its day.
+        #expect(ImportPlanner.preview(export).lastDay == day("2024-02-06"))
+        #expect(throws: ImportPlanError.rowsAfterCutoff(count: 1, latest: day("2024-02-06"))) {
+            try ImportPlanner.plan(export, options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-02-05")))
+        }
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-02-06")))
+        #expect(batch.rows.map(\.outcome) == [.skippedWithError, .applied, .skippedWithError])
+        #expect(batch.closings.count == 1)
     }
 
     /// Rows are read by position. With the two account columns exchanged the file used to
@@ -143,6 +162,8 @@ func fixtureText(_ name: String) throws -> String {
         let export = try LegacyExport(data: Data("\"NAME\",\"BALANCE\",\"CURRENCY\"\n\"Tin\",\"5\",\"EUR\"\n,\n".utf8))
         #expect(export.transactions.isEmpty)
         #expect(export.closings.map(\.name) == ["Tin"])
+        #expect(ImportPlanner.preview(export).lastDay == nil)
+        #expect(ImportPlanner.preview(export).proposedReportingCurrency == "EUR")
     }
 
     @Test func malformedFirstBalanceCannotStandInForTheClosingHeader() throws {

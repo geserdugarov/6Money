@@ -1,8 +1,26 @@
 import Foundation
 import LedgerCore
+import LedgerStore
 import Testing
+@testable import OneMoneyCSV
+
+func amount(_ text: String) -> Amount {
+    Amount(text: text)!
+}
+
 func day(_ iso: String) -> LedgerDay {
     LedgerDay(iso: iso)!
+}
+
+/// Imports the four-transaction fixture into a fresh in-memory ledger, valued in USD.
+func importedLedger(rate: String = "1.25", cutoff: String = "2024-03-02") throws -> LedgerStore {
+    let store = try LedgerStore(path: ":memory:", defaultCurrency: "GBP")
+    let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+    let options = ImportOptions(
+        reportingCurrency: "USD", cutoffDay: day(cutoff), rates: ["EUR": amount(rate)]
+    )
+    try store.apply(.importBatch(try ImportPlanner.plan(export, options: options)))
+    return store
 }
 
 private let transactionHeader = "\"DATE\",\"TYPE\",\"FROM ACCOUNT\",\"TO ACCOUNT / TO CATEGORY\",\"AMOUNT\",\"CURRENCY\",\"AMOUNT 2\",\"CURRENCY 2\",\"TAGS\",\"NOTES\""
@@ -12,4 +30,733 @@ private let closingHeader = "\"NAME\",\"BALANCE\",\"CURRENCY\""
 func exportData(rows: [String], closings: [String]) -> Data {
     let lines = [transactionHeader] + rows + [",", closingHeader] + closings + [","]
     return Data((lines.joined(separator: "\n") + "\n").utf8)
+}
+
+@Suite struct ImportTests {
+    private let settings = PeriodSettings()
+
+    @Test func importReconcilesBalancesAndOpenings() throws {
+        let store = try importedLedger()
+        let snapshot = store.snapshot
+        #expect(snapshot.reportingCurrency == "USD")
+        #expect(snapshot.accounts.map(\.name) == ["Pocket EUR", "Envelope USD"])
+        #expect(snapshot.accounts.map(\.isDefault) == [true, false])
+        let pocket = snapshot.accounts[0], envelope = snapshot.accounts[1]
+
+        // IDs follow the v1 import identity.
+        #expect(pocket.id.uuidString.lowercased() == "079826d8-982b-5253-a508-bdc233285275")
+        #expect(snapshot.entries.first?.receiptID?.uuidString.lowercased() == "4206b8be-10f9-52a5-bf91-c435f3eabca2")
+        #expect(snapshot.reportingOpening?.id.uuidString.lowercased() == "66057346-6b6e-54d8-b8d6-79eb40506075")
+        let ordinals = Dictionary(uniqueKeysWithValues: snapshot.entries.map { ($0.sourceOrdinal!, $0.id.uuidString.lowercased()) })
+        #expect(ordinals[0] == "498dad00-c86b-561f-a0e5-1fddd27d94c7")
+        #expect(ordinals[1] == "649e9ece-fe4f-57d3-b1f3-eb4ad8d1d387")
+
+        // Each account closes at its exported balance and opens at the difference.
+        #expect(snapshot.balance(of: pocket.id).text == "6")
+        #expect(snapshot.balance(of: envelope.id).text == "10")
+        #expect(snapshot.openings[pocket.id]?.text == "4")
+        #expect(snapshot.openings[envelope.id]?.text == "0")
+        #expect(snapshot.reportingOpening?.amount.text == "6.5")
+        #expect(snapshot.reportingOpening?.cutoffValue.text == "17.5")
+        #expect(snapshot.holdings().total.text == "17.5")
+        #expect(snapshot.holdings().missingRates.isEmpty)
+
+        // Categories split into parent and child.
+        let parent = try #require(snapshot.topLevelCategories(.expense).first)
+        #expect(parent.name == "Sample books")
+        #expect(parent.id.uuidString.lowercased() == "2ff8e672-5390-5999-965a-6393c7e4f234")
+        let child = try #require(snapshot.subcategories(of: parent.id).first)
+        #expect(child.name == "Print")
+        #expect(child.id.uuidString.lowercased() == "940ec6e9-9dbd-59fa-a595-c7da8115f3c6")
+        #expect(snapshot.topLevelCategories(.income).map(\.name) == ["Demo income"])
+    }
+
+    @Test func reportsMatchThePlanExample() throws {
+        let snapshot = try importedLedger().snapshot
+        let pocket = snapshot.accounts[0]
+
+        let first = snapshot.summary(of: .day(day("2024-03-01")), scope: .all, settings: settings)
+        #expect(first.starting.text == "6.5")
+        #expect(first.ending.text == "26.5")
+        #expect(first.income.text == "20")
+
+        let second = snapshot.summary(of: .day(day("2024-03-02")), scope: .all, settings: settings)
+        #expect(second.expense.text == "9")
+        #expect(second.net.text == "-9")
+        #expect(second.transfers.isZero)
+        #expect(second.ending.text == "17.5")
+
+        let native = snapshot.summary(of: .day(day("2024-03-02")), scope: .account(pocket.id), settings: settings)
+        #expect(native.currency == "EUR")
+        #expect(native.expense.text == "6")
+        #expect(native.transfers.text == "8")
+        #expect(native.net.text == "2")
+        #expect(native.starting.text == "4")
+        #expect(native.ending.text == "6")
+
+        let march = Period.month(year: 2024, month: 3)
+        let spending = snapshot.categoryTotals(.expense, period: march, scope: .all, settings: settings)
+        #expect(spending.map(\.category.name) == ["Sample books"])
+        #expect(spending.map(\.total.text) == ["9"])
+        let nativeSpending = snapshot.categoryTotals(.expense, period: march, scope: .account(pocket.id), settings: settings)
+        #expect(nativeSpending.map(\.total.text) == ["6"])
+        let breakdown = snapshot.subcategoryTotals(of: spending[0].category.id, period: march, scope: .all, settings: settings)
+        #expect(breakdown.map(\.category.name) == ["Print"])
+        #expect(snapshot.categoryTotals(.income, period: march, scope: .all, settings: settings).map(\.total.text) == ["20"])
+        #expect(snapshot.categoryTotals(.expense, period: .year(2023), scope: .all, settings: settings).map(\.total.text) == ["0"])
+
+        // History keeps the file's order within a day: both expenses, then the transfer.
+        let groups = snapshot.dayGroups(in: .allTime, scope: .all, settings: settings)
+        #expect(groups.map(\.day.iso) == ["2024-03-02", "2024-03-01"])
+        #expect(groups[0].entries.map(\.sourceOrdinal) == [0, 1, 2])
+        #expect(groups[0].net.text == "-9")
+        #expect(groups[1].net.text == "20")
+
+        let found = snapshot.dayGroups(in: .allTime, scope: .all, settings: settings, matching: "проба")
+        #expect(found.flatMap(\.entries).map(\.kind) == [.expense, .expense])
+        #expect(snapshot.dayGroups(in: .allTime, scope: .all, settings: settings, matching: "pocket").first?.entries.count == 3)
+        #expect(snapshot.dayGroups(in: .allTime, scope: .all, settings: settings, matching: "nothing").isEmpty)
+    }
+
+    @Test func balanceCorrectionIsBookedAtTheRate() throws {
+        let store = try importedLedger()
+        let pocket = store.snapshot.accounts[0]
+        try store.apply(.setBalance(accountID: pocket.id, target: amount("10"), day: day("2024-03-02"), note: ""))
+        let snapshot = store.snapshot
+        let summary = snapshot.summary(of: .day(day("2024-03-02")), scope: .all, settings: settings)
+        #expect(summary.adjustments.text == "5")
+        #expect(summary.expense.text == "9")
+        #expect(summary.ending.text == "22.5")
+        #expect(snapshot.holdings().total.text == "22.5")
+    }
+
+    @Test func spendingEverythingLeavesTheRecordedDifference() throws {
+        let store = try importedLedger()
+        let pocket = store.snapshot.accounts[0], envelope = store.snapshot.accounts[1]
+        let category = try #require(store.snapshot.topLevelCategories(.expense).first)
+        try store.apply(.setRate(currency: "EUR", day: day("2024-03-03"), value: amount("1")))
+        for (account, text) in [(pocket.id, "6"), (envelope.id, "10")] {
+            try store.apply(.recordEntry(EntryDraft(
+                kind: .expense, day: day("2024-03-03"), accountID: account, amount: amount(text),
+                categoryID: category.id
+            )))
+        }
+        let snapshot = store.snapshot
+        #expect(snapshot.holdings().total.isZero)
+        #expect(snapshot.summary(of: .allTime, scope: .all, settings: settings).ending.text == "1.5")
+    }
+
+    @Test func cutoffAndRatesAreChecked() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        #expect(throws: ImportPlanError.rowsAfterCutoff(count: 3, latest: day("2024-03-02"))) {
+            try ImportPlanner.plan(export, options: ImportOptions(
+                reportingCurrency: "USD", cutoffDay: day("2024-03-01"), rates: ["EUR": amount("1.25")]
+            ))
+        }
+        #expect(throws: ImportPlanError.missingRate("EUR")) {
+            try ImportPlanner.plan(export, options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-02")))
+        }
+
+        // A later confirmed day and a different rate change only the valuation.
+        let later = try importedLedger(rate: "1.30", cutoff: "2024-03-03").snapshot
+        #expect(later.reportingOpening?.cutoffValue.text == "17.8")
+        #expect(later.reportingOpening?.cutoffDay.iso == "2024-03-03")
+        #expect(later.rates == [Rate(currency: "EUR", day: day("2024-03-03"), value: amount("1.3"))])
+        #expect(later.openings.values.map(\.text).sorted() == ["0", "4"])
+    }
+
+    @Test func importNeedsAnEmptyLedgerAndRollsBackWhole() throws {
+        let store = try importedLedger()
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        let before = try store.changeSequence()
+        #expect(throws: LedgerError.ledgerNotEmpty) {
+            try store.apply(.importBatch(batch))
+        }
+        #expect(try store.changeSequence() == before)
+        #expect(store.snapshot.entries.count == 4)
+
+        // After Delete data the same file imports again under the same IDs.
+        let ids = Set(store.snapshot.entries.map(\.id))
+        try store.apply(.deleteAllData)
+        #expect(store.snapshot.entries.isEmpty)
+        #expect(store.snapshot.reportingOpening == nil)
+        try store.apply(.importBatch(batch))
+        #expect(Set(store.snapshot.entries.map(\.id)) == ids)
+    }
+
+    @Test func snapshotOnlyAccountOpensAtZeroAndLocksItsCurrency() throws {
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        let export = try LegacyExport(data: try fixture("legacy-parser-cases.csv"))
+        #expect(ImportPlanner.requiredRates(export, reportingCurrency: "USD") == ["EUR"])
+        try store.apply(.importBatch(try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-04-03"), rates: ["EUR": amount("1.1")]
+        ))))
+        let snapshot = store.snapshot
+        let tin = try #require(snapshot.accounts.first { $0.name == "Reserve tin" })
+        #expect(snapshot.openings[tin.id]?.text == "0")
+        #expect(throws: LedgerError.currencyLocked) {
+            try store.apply(.updateAccount(tin.id, AccountDraft(name: tin.name, currency: "USD", icon: tin.icon, color: tin.color)))
+        }
+
+        // The same label is an income category and an expense category.
+        #expect(snapshot.topLevelCategories(.expense).map(\.name) == ["Set supplies"])
+        #expect(snapshot.topLevelCategories(.income).map(\.name) == ["Set supplies"])
+        let wallet = try #require(snapshot.accounts.first { $0.name == "Stage wallet" })
+        #expect(snapshot.balance(of: wallet.id).text == "2")
+        #expect(snapshot.openings[wallet.id]?.text == "0")
+        #expect(snapshot.entries.map(\.sequence) == [2, 1, 0])
+    }
+
+    @Test func repeatedClosingAccountIsRefused() throws {
+        let export = try LegacyExport(data: try fixture("legacy-localized.csv"))
+        #expect(throws: ImportPlanError.duplicateClosingAccount(name: "Stage cash", currency: "USD")) {
+            try ImportPlanner.plan(export, options: ImportOptions(
+                reportingCurrency: "USD", cutoffDay: day("2024-04-05"), rates: ["EUR": amount("1.1")]
+            ))
+        }
+    }
+
+    @Test func importSurvivesReopenWithExactDigits() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sixmoney-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("ledger.sqlite").path
+
+        // Drop the repeated closing row so the localized fixture plans cleanly.
+        let text = try fixtureText("legacy-localized.csv")
+            .replacingOccurrences(of: "\"Stage cash\",\"0\",\"USD\"\n\"Stage cash\",\"0\",\"USD\"\n", with: "\"Stage cash\",\"0\",\"USD\"\n")
+        let export = try LegacyExport(data: Data(text.utf8))
+        var store: LedgerStore? = try LedgerStore(path: path, defaultCurrency: "USD")
+        try store?.apply(.importBatch(try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-04-05"), rates: ["EUR": amount("1.1")]
+        ))))
+        store = nil
+
+        let snapshot = try LedgerStore(path: path).snapshot
+        let expense = try #require(snapshot.entries.first { $0.kind == .expense })
+        #expect(expense.reportingAmount.text == "-12.3456789012345678901")
+        #expect(expense.categoryAmount == Money(amount: amount("12.3456789012345678901"), currency: "USD"))
+        #expect(snapshot.categoryLabel(try #require(expense.categoryID)) == "Travel (Hotels (EU))")
+        let purse = try #require(snapshot.accounts.first { $0.name == "Café purse" })
+        #expect(snapshot.openings[purse.id]?.text == "-114.5")
+        #expect(snapshot.balance(of: purse.id).text == "-120.5")
+    }
+
+    /// A transfer inside one currency can credit less than it debits. Editing its note or its
+    /// day must not quietly make the two sides equal.
+    @Test func sameCurrencyTransferKeepsBothAmountsThroughUnrelatedEdits() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: ["02.03.2024,Transfer,Stage wallet,Reserve tin,10,USD,9,USD,,\"  fee kept  \""],
+            closings: ["Stage wallet,40,USD", "Reserve tin,9,USD"]
+        ))
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        try store.apply(.importBatch(try ImportPlanner.plan(
+            export, options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-02"))
+        )))
+        let wallet = try #require(store.snapshot.accounts.first { $0.name == "Stage wallet" })
+        let tin = try #require(store.snapshot.accounts.first { $0.name == "Reserve tin" })
+        let transfer = try #require(store.snapshot.entries.first)
+        #expect(transfer.postings.map(\.amount.text) == ["-10", "9"])
+        #expect(transfer.note == "  fee kept  ")
+
+        // A new day and nothing else: both amounts and the padded note stay.
+        var draft = EntryDraft(
+            kind: .transfer, day: day("2024-03-01"), accountID: wallet.id, amount: amount("10"),
+            counterAccountID: tin.id, note: transfer.note
+        )
+        try store.apply(.updateEntry(transfer.id, draft))
+        var saved = try #require(store.snapshot.entry(transfer.id))
+        #expect(saved.day == day("2024-03-01"))
+        #expect(saved.postings.map(\.amount.text) == ["-10", "9"])
+        #expect(saved.note == "  fee kept  ")
+        #expect(store.snapshot.balance(of: tin.id).text == "9")
+        #expect(store.snapshot.balance(of: wallet.id).text == "40")
+
+        // A retyped note is trimmed like any new note. The amounts still stay.
+        draft.note = "  bank fee  "
+        try store.apply(.updateEntry(transfer.id, draft))
+        saved = try #require(store.snapshot.entry(transfer.id))
+        #expect(saved.note == "bank fee")
+        #expect(saved.postings.map(\.amount.text) == ["-10", "9"])
+
+        // Both amounts can be set, and a changed amount alone moves the full sum.
+        draft.counterAmount = amount("9.5")
+        try store.apply(.updateEntry(transfer.id, draft))
+        #expect(store.snapshot.balance(of: tin.id).text == "9.5")
+        draft.counterAmount = nil
+        draft.amount = amount("20")
+        try store.apply(.updateEntry(transfer.id, draft))
+        #expect(store.snapshot.entry(transfer.id)?.postings.map(\.amount.text) == ["-20", "20"])
+    }
+
+    @Test func untouchedImportedNoteSurvivesAnAmountEdit() throws {
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        let export = try LegacyExport(data: try fixture("legacy-parser-cases.csv"))
+        try store.apply(.importBatch(try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-04-03"), rates: ["EUR": amount("1.1")]
+        ))))
+        let padded = "  keep \"both\"\nlines  "
+        let expense = try #require(store.snapshot.entries.first { $0.kind == .expense })
+        #expect(expense.note == padded)
+
+        var draft = EntryDraft(
+            kind: .expense, day: expense.day, accountID: expense.accountID, amount: amount("4"),
+            categoryID: expense.categoryID, note: expense.note
+        )
+        try store.apply(.updateEntry(expense.id, draft))
+        #expect(store.snapshot.entry(expense.id)?.note == padded)
+        #expect(store.snapshot.entry(expense.id)?.postings[0].amount.text == "-4")
+
+        draft.note = padded + " "
+        try store.apply(.updateEntry(expense.id, draft))
+        #expect(store.snapshot.entry(expense.id)?.note == "keep \"both\"\nlines")
+    }
+
+    @Test func importKeepsTheRatesItWasValuedWith() throws {
+        let store = try importedLedger()
+        let receiptID = try #require(store.snapshot.entries.first?.receiptID)
+        let quote = Rate(currency: "EUR", day: day("2024-03-02"), value: amount("1.25"))
+        #expect(try store.receiptRates(receiptID) == [quote])
+        #expect(store.snapshot.rates == [quote])
+
+        // A new quote for the cutoff day replaces the active one. The receipt keeps the
+        // quote behind its 17.50 closing value.
+        try store.apply(.setRate(currency: "EUR", day: day("2024-03-02"), value: amount("1.4")))
+        #expect(store.snapshot.rate(for: "EUR", on: day("2024-03-02"))?.text == "1.4")
+        #expect(try store.receiptRates(receiptID) == [quote])
+        #expect(store.snapshot.reportingOpening?.cutoffValue.text == "17.5")
+
+        try store.apply(.deleteAllData)
+        #expect(try store.receiptRates(receiptID).isEmpty)
+    }
+
+    /// An export with a scheduled row: its balances, and so its rates, are dated on that
+    /// later day. The quote used to value the earlier balance too, as if already in effect.
+    @Test func scheduledRowDatesTheRateAfterTheBalancesItDoesNotValue() throws {
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        let export = try LegacyExport(data: try fixture("legacy-scheduled-foreign.csv"))
+        let options = ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2099-03-02"), rates: ["EUR": amount("1.2")]
+        )
+        try store.apply(.importBatch(try ImportPlanner.plan(export, options: options)))
+        let snapshot = store.snapshot
+        #expect(snapshot.rates == [Rate(currency: "EUR", day: day("2099-03-02"), value: amount("1.2"))])
+        let tin = try #require(snapshot.accounts.first { $0.name == "Travel tin" })
+
+        // Before the scheduled row the account holds 10 EUR, and no quote is in effect.
+        let earlier = day("2026-06-01")
+        #expect(snapshot.balance(of: tin.id, through: earlier).text == "10")
+        #expect(snapshot.holdings(on: earlier).missingRates == ["EUR"])
+        #expect(snapshot.holdings(on: earlier).total.text == "5")
+        #expect(snapshot.upcomingRate(for: "EUR", after: earlier)?.value.text == "1.2")
+        // On the balance day it reconciles with the file: 20 EUR at 1,2 and 5 USD.
+        #expect(snapshot.holdings(on: day("2099-03-02")).missingRates.isEmpty)
+        #expect(snapshot.holdings(on: day("2099-03-02")).total.text == "29")
+
+        // A rate for the earlier day values the earlier balance and leaves the later one alone.
+        try store.apply(.setRate(currency: "EUR", day: earlier, value: amount("1.25")))
+        #expect(store.snapshot.holdings(on: earlier).total.text == "17.5")
+        #expect(store.snapshot.holdings(on: day("2099-03-02")).total.text == "29")
+    }
+
+    @Test func deletingAnImportedEntryMarksItsReceiptRow() throws {
+        let store = try importedLedger()
+        let imported = try store.changeSequence()
+        let receiptID = try #require(store.snapshot.entries.first?.receiptID)
+        #expect(try store.receiptRows(changedAfter: imported).isEmpty)
+        let written = try store.receiptRows(changedAfter: imported - 1)
+        #expect(written.map(\.ordinal) == [0, 1, 2, 3])
+        #expect(written.allSatisfy { $0.outcome == .applied && $0.revision == 1 && $0.changeSequence == imported })
+
+        // A scan from the import's sequence finds the tombstone and the receipt row together.
+        let entry = try #require(store.snapshot.entries.first { $0.sourceOrdinal == 1 })
+        try store.apply(.deleteEntry(entry.id))
+        #expect(try store.receiptRows(changedAfter: imported) == [
+            ReceiptRowChange(receiptID: receiptID, ordinal: 1, outcome: .deleted, revision: 2, changeSequence: imported + 1),
+        ])
+        #expect(try store.tombstones("entry") == [entry.id.uuidString.lowercased()])
+    }
+
+    /// A row set aside for a bad amount still shows that the file reaches its day.
+    @Test func skippedRowStillCountsTowardTheCutoff() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "06.04.2024,Expense,Stage wallet,Props,abc,USD,1,USD,,",
+                "05.04.2024,Expense,Stage wallet,Props,3,USD,3,USD,,",
+                "31.02.2024,Expense,Stage wallet,Props,3,USD,3,USD,,",
+            ],
+            closings: ["Stage wallet,7,USD"]
+        ))
+        #expect(export.invalidRows.map(\.day) == [day("2024-04-06"), nil])
+        let preview = ImportPlanner.preview(export)
+        #expect(preview.expenseCount == 1)
+        #expect(preview.firstDay == day("2024-04-05"))
+        #expect(preview.lastDay == day("2024-04-06"))
+
+        #expect(throws: ImportPlanError.rowsAfterCutoff(count: 1, latest: day("2024-04-06"))) {
+            try ImportPlanner.plan(export, options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-04-05")))
+        }
+        let batch = try ImportPlanner.plan(
+            export, options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-04-06"))
+        )
+        #expect(batch.entries.count == 1)
+        #expect(batch.rows.map(\.outcome) == [.skippedWithError, .applied, .skippedWithError])
+    }
+
+    /// One name and one currency on both sides resolve to one account. Both legs landed on
+    /// it, and the ledger then refused every later edit of the entry.
+    @Test func transferToTheSameAccountIsSetAside() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "03.03.2024,Transfer,Stage wallet,Stage wallet,10,USD,9,USD,,fee",
+                "02.03.2024,Transfer,Stage wallet,Stage wallet,10,USD,9,EUR,,",
+            ],
+            closings: ["Stage wallet,40,USD"]
+        ))
+        #expect(export.invalidRows.map(\.ordinal) == [0])
+        #expect(export.invalidRows.first?.reason == "Transfer from an account to itself")
+        #expect(export.invalidRows.first?.day == day("2024-03-03"))
+        // The same name in another currency is another account.
+        #expect(export.transactions.map(\.ordinal) == [1])
+
+        let options = ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-03"), rates: ["EUR": amount("1.1")])
+        var batch = try ImportPlanner.plan(export, options: options)
+        #expect(batch.rows.map(\.outcome) == [.skippedWithError, .applied])
+        #expect(batch.entries.count == 1)
+        #expect(batch.openings.first { $0.accountID == batch.accounts[0].id }?.amount.text == "50")
+
+        // The store checks the same thing for a batch from anywhere else.
+        batch.entries[0].postings[1].accountID = batch.entries[0].postings[0].accountID
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        #expect(throws: LedgerError.invalidImport("A transfer moves money from an account to itself.")) {
+            try store.apply(.importBatch(batch))
+        }
+        #expect(store.snapshot.acceptsImport)
+    }
+
+    /// The planner writes a zero for every transfer. The store does not take its word for it.
+    @Test func transferWithAReportingAmountIsRefused() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        var batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        let index = try #require(batch.entries.firstIndex { $0.kind == .transfer })
+        batch.entries[index].reportingAmount = amount("10")
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        #expect(throws: LedgerError.invalidImport("A transfer carries a value in the default currency.")) {
+            try store.apply(.importBatch(batch))
+        }
+        #expect(store.snapshot.acceptsImport)
+        #expect(try store.changeSequence() == 0)
+    }
+
+    @Test func importChecksPostingDirectionsBeforeCommitting() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        let store = try LedgerStore(path: ":memory:")
+        for index in batch.entries.indices {
+            let entry = batch.entries[index]
+            for leg in entry.postings.indices {
+                var broken = batch
+                broken.entries[index].postings[leg].amount = entry.postings[leg].amount.negated
+                #expect(throws: LedgerError.self) { try store.apply(.importBatch(broken)) }
+            }
+            if entry.kind != .transfer {
+                var broken = batch
+                broken.entries[index].reportingAmount = entry.reportingAmount.negated
+                #expect(throws: LedgerError.self) { try store.apply(.importBatch(broken)) }
+                broken = batch
+                broken.entries[index].categoryAmount?.amount = Amount(-1)
+                #expect(throws: LedgerError.self) { try store.apply(.importBatch(broken)) }
+            }
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+        #expect(try store.receiptRows(changedAfter: 0).isEmpty)
+        try store.apply(.importBatch(batch))
+        #expect(store.snapshot.entries.map(\.postings) == batch.entries.map(\.postings))
+    }
+
+    @Test func zeroOnEitherSideOfAnImportIsAllowed() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "02.03.2024,Transfer,Tin,Jar,0,USD,3,USD,,",
+                "02.03.2024,Transfer,Tin,Jar,3,USD,0,USD,,",
+                "02.03.2024,Income,Jar,Pay,0,USD,0,USD,,",
+                "02.03.2024,Expense,Jar,Books,0,USD,0,USD,,",
+            ], closings: ["Tin,1,USD", "Jar,3,USD"]
+        ))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02")
+        ))
+        let store = try LedgerStore(path: ":memory:")
+        try store.apply(.importBatch(batch))
+        #expect(store.snapshot.entries.map { $0.postings.map(\.amount.text) } == [["0", "3"], ["-3", "0"], ["0"], ["0"]])
+    }
+
+    /// A rate saved in Settings has at most 15 integer and 19 fraction digits. An imported one
+    /// went unchecked and could then not be saved again.
+    @Test func importedRateKeepsToTheInputBounds() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        func options(_ rate: String) -> ImportOptions {
+            ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount(rate)])
+        }
+        for rate in ["1.00000000000000000001", "1000000000000000", "1" + String(repeating: "0", count: 400)] {
+            #expect(throws: ImportPlanError.rateOutOfBounds("EUR")) {
+                try ImportPlanner.plan(export, options: options(rate))
+            }
+            #expect(throws: ImportPlanError.rateOutOfBounds("EUR")) {
+                try ImportPlanner.cutoffValue(export, options: options(rate))
+            }
+        }
+        #expect(throws: ImportPlanError.missingRate("EUR")) {
+            try ImportPlanner.plan(export, options: options("0"))
+        }
+
+        // The longest rate that Settings takes imports, and Settings saves it again unchanged.
+        let longest = "999999999999999.9999999999999999999"
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        var batch = try ImportPlanner.plan(export, options: options(longest))
+        try store.apply(.importBatch(batch))
+        try store.apply(.setRate(currency: "EUR", day: day("2024-03-02"), value: amount(longest)))
+
+        // The store refuses a longer one in a batch built some other way.
+        batch.rates[0].value = amount("1.00000000000000000001")
+        let other = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        #expect(throws: LedgerError.invalidImport("An exchange rate cannot be used.")) {
+            try other.apply(.importBatch(batch))
+        }
+    }
+
+    /// An account that only transactions name is imported archived at zero. The preview has
+    /// to say so, most of all for a file with no closing balances at all.
+    @Test func previewNamesAccountsWithoutAClosingBalance() throws {
+        let rows = [
+            "03.03.2024,Transfer,Stage wallet,Reserve tin,10,USD,9,EUR,,",
+            "02.03.2024,Expense,Prop box,Props,3,USD,3,USD,,",
+            "01.03.2024,Income,Stage wallet,Tickets,5,EUR,5,EUR,,",
+            "01.03.2024,Expense,Prop box,Props,abc,GBP,1,GBP,,",
+        ]
+        let export = try LegacyExport(data: exportData(rows: rows, closings: ["Stage wallet,40,USD", "Idle jar,1,USD"]))
+        let preview = ImportPlanner.preview(export)
+        #expect(preview.closingCount == 2)
+        // In the order they first appear. The same name in another currency is another
+        // account, and a row that is set aside creates none.
+        #expect(preview.unlistedAccounts == [
+            .init(name: "Reserve tin", currency: "EUR"), .init(name: "Prop box", currency: "USD"),
+            .init(name: "Stage wallet", currency: "EUR"),
+        ])
+
+        // They are the accounts the plan archives at zero.
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-03"), rates: ["EUR": amount("1.1")]
+        ))
+        let archived = batch.accounts.filter(\.isArchived)
+        #expect(archived.map { ImportPreview.UnlistedAccount(name: $0.name, currency: $0.currency) } == preview.unlistedAccounts)
+        #expect(archived.allSatisfy { account in batch.openings.first { $0.accountID == account.id }?.amount.isZero == true })
+        #expect(batch.accounts.filter { !$0.isArchived }.map(\.name) == ["Stage wallet", "Idle jar"])
+
+        // With no closing table, every account is one of them.
+        let headless = try LegacyExport(data: Data(("DATE,TYPE,FROM ACCOUNT,TO ACCOUNT / TO CATEGORY,AMOUNT,CURRENCY,AMOUNT 2,CURRENCY 2,TAGS,NOTES\n" + rows.joined(separator: "\n") + "\n").utf8))
+        let all = ImportPlanner.preview(headless)
+        #expect(all.closingCount == 0)
+        #expect(all.unlistedAccounts.map(\.name) == ["Stage wallet", "Reserve tin", "Prop box", "Stage wallet"])
+        #expect(ImportPlanner.preview(try LegacyExport(data: try fixture("legacy-ledger.csv"))).unlistedAccounts.isEmpty)
+        #expect(ImportPlanner.preview(try LegacyExport(data: try fixture("legacy-unlisted.csv"))).unlistedAccounts
+            == [.init(name: "Loan box", currency: "USD")])
+    }
+
+    /// One 5 USD expense and no closing table. The account opened at zero, while the recorded
+    /// balance opened at +5 so as to end at a zero that no file had stated.
+    @Test func fileWithoutClosingBalancesOpensTheRecordedBalanceAtZero() throws {
+        let header = "DATE,TYPE,FROM ACCOUNT,TO ACCOUNT / TO CATEGORY,AMOUNT,CURRENCY,AMOUNT 2,CURRENCY 2,TAGS,NOTES\n"
+        let row = "02.03.2024,Expense,Jar,Props,5,USD,5,USD,,"
+        let export = try LegacyExport(data: Data((header + row + "\n").utf8))
+        let options = ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-02"))
+        #expect(try ImportPlanner.cutoffValue(export, options: options) == nil)
+        let batch = try ImportPlanner.plan(export, options: options)
+        #expect(batch.reportingOpening == nil)
+        #expect(batch.openings.map(\.amount.text) == ["0"])
+
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        try store.apply(.importBatch(batch))
+        let jar = try #require(store.snapshot.accounts.first)
+        #expect(jar.isArchived)
+        #expect(store.snapshot.reportingOpening == nil)
+        // The account and the recorded balance tell one story: from nothing to 5 spent.
+        for scope in [ReportScope.all, .account(jar.id)] {
+            let summary = store.snapshot.summary(of: .allTime, scope: scope, settings: settings)
+            #expect(summary.starting.isZero)
+            #expect(summary.ending.text == "-5")
+        }
+        // The receipt still marks the ledger as imported.
+        #expect(!store.snapshot.acceptsImport)
+
+        let fixed = try LegacyExport(data: try fixture("legacy-no-closings.csv"))
+        #expect(try ImportPlanner.plan(fixed, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-05-02")
+        )).reportingOpening == nil)
+
+        // A closing table states the value to work back from, also when it states zero.
+        for (closing, opening) in [("7", "12"), ("0", "5")] {
+            let listed = try LegacyExport(data: exportData(rows: [row], closings: ["Jar,\(closing),USD"]))
+            #expect(try ImportPlanner.cutoffValue(listed, options: options)?.text == closing)
+            let anchored = try ImportPlanner.plan(listed, options: options)
+            #expect(anchored.reportingOpening?.amount.text == opening)
+            #expect(anchored.reportingOpening?.cutoffValue.text == closing)
+            #expect(anchored.openings.map(\.amount.text) == [opening])
+        }
+    }
+
+    /// The planner refuses rows dated after the balance day. The batch it returns has public
+    /// fields, and with its day moved to before an expense it used to commit all the same.
+    @Test func plannedBatchCannotBeMovedToBeforeItsEntries() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        var batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        try batch.validate()
+        batch.cutoffDay = day("2024-03-01")
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        #expect(throws: LedgerError.invalidImport("An entry is dated after the day of the closing balances.")) {
+            try store.apply(.importBatch(batch))
+        }
+        #expect(store.snapshot.acceptsImport)
+        #expect(try store.receiptRows(changedAfter: 0).isEmpty)
+    }
+
+    /// The CSV grammar takes a zero amount, and the ledger asked for more than zero on every
+    /// later save, so such an entry could not even have its note changed.
+    @Test func importedZeroAmountsSurviveUnrelatedEdits() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "02.03.2024,Transfer,Stage wallet,Reserve tin,2,USD,0,USD,,",
+                "02.03.2024,Expense,Stage wallet,Props,0,USD,0,USD,,",
+            ],
+            closings: ["Stage wallet,40,USD", "Reserve tin,9,USD"]
+        ))
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        try store.apply(.importBatch(try ImportPlanner.plan(
+            export, options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-02"))
+        )))
+        let wallet = try #require(store.snapshot.accounts.first { $0.name == "Stage wallet" })
+        let tin = try #require(store.snapshot.accounts.first { $0.name == "Reserve tin" })
+        let transfer = try #require(store.snapshot.entries.first { $0.kind == .transfer })
+        let expense = try #require(store.snapshot.entries.first { $0.kind == .expense })
+        #expect(transfer.postings.map(\.amount.text) == ["-2", "0"])
+
+        // A new day and note, with the amounts as the entry form sends them back.
+        var draft = EntryDraft(
+            kind: .transfer, day: day("2024-03-01"), accountID: wallet.id, amount: amount("2"),
+            counterAccountID: tin.id, counterAmount: .zero, note: "nothing arrived"
+        )
+        try store.apply(.updateEntry(transfer.id, draft))
+        var saved = try #require(store.snapshot.entry(transfer.id))
+        #expect(saved.day == day("2024-03-01"))
+        #expect(saved.note == "nothing arrived")
+        #expect(saved.postings == transfer.postings)
+        #expect(store.snapshot.balance(of: tin.id).text == "9")
+
+        var expenseDraft = EntryDraft(
+            kind: .expense, day: day("2024-03-01"), accountID: wallet.id, amount: .zero,
+            categoryID: expense.categoryID, note: "free sample"
+        )
+        try store.apply(.updateEntry(expense.id, expenseDraft))
+        saved = try #require(store.snapshot.entry(expense.id))
+        #expect(saved.note == "free sample")
+        #expect(saved.postings == expense.postings)
+        #expect(saved.categoryAmount == Money(amount: .zero, currency: "USD"))
+
+        // A changed movement is a new one and needs real amounts on both sides.
+        draft.amount = amount("3")
+        #expect(throws: LedgerError.counterAmountRequired) {
+            try store.apply(.updateEntry(transfer.id, draft))
+        }
+        expenseDraft.accountID = tin.id
+        #expect(throws: LedgerError.amountNotPositive) {
+            try store.apply(.updateEntry(expense.id, expenseDraft))
+        }
+        #expect(throws: LedgerError.amountNotPositive) {
+            try store.apply(.recordEntry(expenseDraft))
+        }
+        draft.counterAmount = amount("3")
+        try store.apply(.updateEntry(transfer.id, draft))
+        #expect(store.snapshot.entry(transfer.id)?.postings.map(\.amount.text) == ["-3", "3"])
+    }
+
+    /// Resetting and importing the same file gives the new entries the IDs of the old ones.
+    /// A second store that still shows the old ledger must not be able to act on them.
+    @Test func staleStoreCannotTouchAReimportedLedger() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sixmoney-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("ledger.sqlite").path
+
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        let first = try LedgerStore(path: path, defaultCurrency: "USD")
+        try first.apply(.importBatch(batch))
+        let second = try LedgerStore(path: path, defaultCurrency: "USD")
+        let stale = try #require(second.snapshot.entries.first)
+        let oldLedger = second.snapshot.ledgerID
+
+        try first.apply(.deleteAllData)
+        try first.apply(.importBatch(batch))
+        #expect(first.snapshot.entry(stale.id) != nil)
+        #expect(first.snapshot.ledgerID != oldLedger)
+
+        // Nothing goes through, whatever the command, and the file is left as it was.
+        let before = try first.changeSequence()
+        #expect(throws: LedgerError.ledgerReplaced) { try second.apply(.deleteEntry(stale.id)) }
+        #expect(throws: LedgerError.ledgerReplaced) { try second.apply(.deleteEntry(stale.id)) }
+        #expect(throws: LedgerError.ledgerReplaced) {
+            try second.apply(.setRate(currency: "EUR", day: day("2024-03-02"), value: amount("2")))
+        }
+        #expect(second.snapshot.ledgerID == oldLedger)
+        #expect(try first.changeSequence() == before)
+        try first.refresh()
+        #expect(first.snapshot.entries.count == 4)
+        #expect(first.snapshot.rate(for: "EUR")?.text == "1.25")
+
+        // Once its caller has refreshed, and so seen the new ledger, the store works again.
+        try second.refresh()
+        #expect(second.snapshot.ledgerID == first.snapshot.ledgerID)
+        try second.apply(.deleteEntry(stale.id))
+        #expect(second.snapshot.entries.count == 3)
+    }
+
+    /// A file with headers and no rows used to leave a receipt and a zero opening behind, and
+    /// the next import then loaded the wrong opening.
+    @Test func emptyFileImportsNothingAndOneImportOwnsTheOpenings() throws {
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        let options = ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")])
+        for empty in [
+            exportData(rows: [], closings: []),
+            exportData(rows: ["02.03.2024,Expense,Stage wallet,Props,abc,USD,1,USD,,"], closings: []),
+        ] {
+            let export = try LegacyExport(data: empty)
+            #expect(throws: ImportPlanError.nothingToImport) {
+                try ImportPlanner.plan(export, options: options)
+            }
+        }
+        #expect(store.snapshot.acceptsImport)
+
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let batch = try ImportPlanner.plan(export, options: options)
+        try store.apply(.importBatch(batch))
+        #expect(store.snapshot.reportingOpening?.amount.text == "6.5")
+        #expect(!store.snapshot.acceptsImport)
+        #expect(throws: LedgerError.ledgerNotEmpty) {
+            try store.apply(.importBatch(batch))
+        }
+    }
 }
