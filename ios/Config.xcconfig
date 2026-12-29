@@ -1,0 +1,11 @@
+// Shared build settings. Put your own team and bundle ID in Local.xcconfig, which git ignores:
+//
+//   SIXMONEY_TEAM = ABCDE12345
+//   SIXMONEY_BUNDLE_ID = com.yourname.sixmoney
+//
+// The Simulator needs neither.
+
+SIXMONEY_TEAM =
+SIXMONEY_BUNDLE_ID = org.example.sixmoney
+
+#include? "Local.xcconfig"

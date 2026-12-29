@@ -21,6 +21,7 @@
 *.mobileprovision
 *.provisionprofile
 *.keychain-db
+/ios/Local.xcconfig
 
 # Private screenshots, financial exports, and working copies of ledgers
 tmp/
