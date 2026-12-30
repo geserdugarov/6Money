@@ -86,6 +86,7 @@ struct IconTile: View {
     }
 }
 
+/// The bar at the top of each tab: Settings, what is in scope and its value, and one action.
 struct HeaderBar<Trailing: View>: View {
     @Environment(AppModel.self) private var model
     @ViewBuilder var trailing: Trailing
@@ -93,6 +94,15 @@ struct HeaderBar<Trailing: View>: View {
     var body: some View {
         let header = HeaderModel(snapshot: model.snapshot, scope: model.scope, today: model.today)
         HStack(alignment: .center) {
+            Button {
+                model.showsSettings = true
+            } label: {
+                Image(systemName: "person.crop.circle")
+                    .font(.system(size: 28, weight: .light))
+            }
+            .accessibilityLabel("Settings")
+            .frame(width: 48, alignment: .leading)
+
             Spacer(minLength: 4)
             Menu {
                 Button("All accounts") { model.scope = .all }

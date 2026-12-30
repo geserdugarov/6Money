@@ -13,6 +13,11 @@ struct LaunchFailure: Error {
     var message: String
 }
 
+struct LaunchImport: Identifiable {
+    let id = UUID()
+    var url: URL
+}
+
 /// The app's single source of state: the committed ledger and what the screens are looking at.
 @MainActor
 @Observable
@@ -25,9 +30,15 @@ final class AppModel {
     var scope: ReportScope = .all
     var today: LedgerDay
     var errorMessage: String?
+    var showsSettings = false
     var showsPeriodSheet = false
+    /// A CSV named on the command line, opened in the import screen at launch.
+    var launchImport: LaunchImport?
     /// Light or dark when `-appearance` asks for one. Nil follows the system.
     var forcedColorScheme: ColorScheme?
+    /// Seconds an import spends preparing when `-importDelay` asks for it, as a large file
+    /// would, so a check can cancel it there.
+    private(set) var importDelay: TimeInterval = 0
 
     let settings = PeriodSettings()
     /// True for the throwaway ledgers the launch arguments select.
@@ -40,6 +51,8 @@ final class AppModel {
         today = LedgerDay.today()
         period = .month(containing: LedgerDay.today(), settings: PeriodSettings())
         tab = .overview
+        // A copy left behind when the app closed with the share sheet open.
+        removeStagedExports()
     }
 
     /// Opens the ledger file. `-demo` uses a fictional in-memory ledger, `-ephemeral` an empty
@@ -82,11 +95,116 @@ final class AppModel {
         }
     }
 
+    /// Commits a command and reports a failure through the shared alert.
+    @discardableResult
+    func perform(_ command: LedgerCommand) -> Bool {
+        do {
+            try run(command)
+            return true
+        } catch {
+            errorMessage = AppModel.describe(error)
+            return false
+        }
+    }
+
+    /// Commits a command, leaving the caller to show a failure.
+    @discardableResult
+    func run(_ command: LedgerCommand) throws -> UUID? {
+        let created: UUID?
+        do {
+            created = try store.apply(command)
+        } catch {
+            // A refusal can be the first sign that another writer changed the file: the entry
+            // is gone or was saved again, an account is archived now, a currency changed, or
+            // the ledger was reset. Show what the file holds before the user tries again.
+            catchUpWithFile()
+            if case LedgerError.ledgerReplaced = error {
+                // The editor that sent the command closed with its ledger, so the reason is
+                // shown here, over the new one.
+                errorMessage = AppModel.describe(error)
+            }
+            throw error
+        }
+        adoptSnapshot()
+        if case .deleteAllData = command {
+            removeStagedExports()
+        }
+        return created
+    }
+
+    /// Reads the file again when another writer has changed it since the snapshot on screen.
+    private func catchUpWithFile() {
+        guard (try? store.isCurrent()) != true else { return }
+        try? store.refresh()
+        adoptSnapshot()
+    }
+
+    private func adoptSnapshot() {
+        let previousLedger = snapshot.ledgerID
+        snapshot = store.snapshot
+        if snapshot.ledgerID != previousLedger {
+            leaveReplacedLedger()
+        }
+        // An archived account keeps its scope, for browsing its history. Only a deleted one
+        // has nothing left to show.
+        if case .account(let id) = scope, snapshot.account(id) == nil {
+            scope = .all
+        }
+    }
+
+    /// Closes everything that was opened on a ledger that is gone: after Delete all data
+    /// here, or when a refresh finds that another writer reset the file.
+    ///
+    /// Refreshing makes the store take commands again. An editor left open would still hold
+    /// the old ledger's draft and IDs, and importing the same file gives the new records
+    /// those IDs, so a second tap on Save would write the old draft into the new ledger.
+    /// The sheets this model presents close here. Every view's own state and the sheets it
+    /// presents go with the tab view, which `RootView` rebuilds for each ledger.
+    private func leaveReplacedLedger() {
+        showsSettings = false
+        showsPeriodSheet = false
+        launchImport = nil
+        scope = .all
+    }
+
     func refreshToday() {
         let now = LedgerDay.today()
         if now != today {
             today = now
         }
+    }
+
+    /// Where a copy of the ledger waits while the share sheet is open.
+    private static var exportFolder: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("Export", isDirectory: true)
+    }
+
+    /// Writes a copy of the ledger file to a temporary folder for sharing. The copy is the
+    /// whole ledger, so call `removeStagedExports()` when the share sheet is done with it.
+    func exportCopy() throws -> URL {
+        let folder = AppModel.exportFolder
+        removeStagedExports()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("6Money-\(today.iso).sqlite")
+        do {
+            try store.exportCopy(to: url.path)
+        } catch {
+            // The store hands over no copy of a ledger that replaced the one on screen.
+            removeStagedExports()
+            catchUpWithFile()
+            throw error
+        }
+        // The copy is of the file. If another writer added to the ledger since the screens
+        // were drawn, they now show what was exported.
+        catchUpWithFile()
+        return url
+    }
+
+    /// Removes the copy staged for sharing: when sharing finishes or is canceled, when the
+    /// data is deleted, and at launch. A copy the share sheet saved somewhere else is another
+    /// file and stays where the user put it.
+    func removeStagedExports() {
+        try? FileManager.default.removeItem(at: AppModel.exportFolder)
     }
 
     func stepPeriod(_ direction: Int) {
@@ -97,6 +215,9 @@ final class AppModel {
         (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
     }
 
+    /// `-tab <name>`, `-show <sheet>`, `-period year`, `-importFile <path>`,
+    /// `-importDelay <seconds>`, and `-appearance light|dark` set up a screen directly, for
+    /// screenshots and checks. They apply only to the throwaway ledgers.
     private func applyLaunchArguments(_ arguments: [String]) {
         func value(after flag: String) -> String? {
             guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else { return nil }
@@ -108,6 +229,12 @@ final class AppModel {
         if value(after: "-period") == "year" {
             period = .year(containing: today, settings: settings)
         }
+        if let path = value(after: "-importFile") {
+            launchImport = LaunchImport(url: URL(fileURLWithPath: path))
+        }
+        if let seconds = value(after: "-importDelay").flatMap(TimeInterval.init), seconds > 0 {
+            importDelay = seconds
+        }
         switch value(after: "-appearance") {
         case "dark": forcedColorScheme = .dark
         case "light": forcedColorScheme = .light
@@ -115,6 +242,7 @@ final class AppModel {
         }
         switch value(after: "-show") {
         case "period": showsPeriodSheet = true
+        case "settings": showsSettings = true
         default: break
         }
     }

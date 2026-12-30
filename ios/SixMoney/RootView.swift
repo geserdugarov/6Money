@@ -11,8 +11,17 @@ struct RootView: View {
                 .tabItem { Label("Overview", systemImage: "chart.bar.xaxis") }
                 .tag(AppTab.overview)
         }
+        // Everything a tab holds belongs to one ledger: search text and focus, selections, and
+        // the editors it presents with their drafts and IDs. A new ledger gets new tabs, which
+        // closes those editors. The sheets below are closed by the model.
         .id(model.snapshot.ledgerID)
         .tint(Theme.ink)
+        .sheet(isPresented: $model.showsSettings) {
+            SettingsView()
+        }
+        .sheet(item: $model.launchImport) { request in
+            ImportView(initialFile: request.url)
+        }
         .sheet(isPresented: $model.showsPeriodSheet) {
             PeriodSheet()
                 .presentationDetents([.fraction(0.7), .large])

@@ -23,6 +23,8 @@ targets:
       - package: SixMoneyPackage
         product: LedgerStore
       - package: SixMoneyPackage
+        product: OneMoneyCSV
+      - package: SixMoneyPackage
         product: LedgerPresentation
     settings:
       base:

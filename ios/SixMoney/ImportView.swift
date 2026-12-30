@@ -1,0 +1,333 @@
+import LedgerCore
+import LedgerPresentation
+import OneMoneyCSV
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Brings a 1Money CSV export into an empty ledger: choose the file, check the summary, commit.
+struct ImportView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    /// A file to read straight away, used by automated checks in place of the picker.
+    var initialFile: URL?
+
+    @State private var showsPicker = false
+    @State private var isReading = false
+    @State private var isImporting = false
+    @State private var export: LegacyExport?
+    @State private var preview = ImportPreview()
+    @State private var currency = ""
+    /// The day the closing balances describe. The file's latest day is suggested. A file with
+    /// no dated rows leaves this nil until the user chooses a day.
+    @State private var cutoff: LedgerDay?
+    /// Each typed rate belongs to the default currency it was typed for. Another default
+    /// currency starts with empty fields.
+    @State private var rates = RateInputs()
+    @State private var problem: String?
+    @State private var imported: Int?
+    /// The import under way, from planning to the commit. Cancel stops it before it saves.
+    @State private var work: Task<Void, Never>?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let imported {
+                    finished(imported)
+                } else if !model.snapshot.acceptsImport {
+                    Section {
+                        Text("An import needs an empty ledger. Export a copy if you want to keep what is here, then use Delete all data in Settings and import again.")
+                    }
+                } else if let export {
+                    summary(export)
+                    options(export)
+                        .disabled(isImporting)
+                } else {
+                    Section {
+                        Text("In 1Money, export your data as a CSV file and save it to Files or iCloud Drive. Then choose that file here.")
+                        Button(isReading ? "Reading…" : "Choose CSV file") {
+                            showsPicker = true
+                        }
+                        .disabled(isReading)
+                    } footer: {
+                        if let problem {
+                            Text(problem).foregroundStyle(Theme.expense)
+                        } else {
+                            Text("The file is read on this iPhone. Nothing is uploaded.")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Import from 1Money")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(imported == nil ? "Cancel" : "Done") {
+                        // Cancel means nothing is saved, also when the import is being
+                        // prepared at that moment.
+                        work?.cancel()
+                        dismiss()
+                    }
+                }
+            }
+            // A swipe would leave the import running behind a closed sheet. Cancel stops it.
+            .interactiveDismissDisabled(isImporting)
+            .onDisappear {
+                work?.cancel()
+            }
+            .fileImporter(
+                isPresented: $showsPicker, allowedContentTypes: [.commaSeparatedText, .plainText, .data]
+            ) { result in
+                switch result {
+                case .success(let url): read(url)
+                case .failure(let error): problem = AppModel.describe(error)
+                }
+            }
+            .onAppear {
+                if let initialFile, export == nil, !isReading {
+                    read(initialFile)
+                }
+            }
+        }
+    }
+
+    private var reportingCurrency: String {
+        currency.trimmingCharacters(in: .whitespaces).uppercased()
+    }
+
+    @ViewBuilder
+    private func summary(_ export: LegacyExport) -> some View {
+        Section("In this file") {
+            LabeledContent("Income", value: "\(preview.incomeCount)")
+            LabeledContent("Expenses", value: "\(preview.expenseCount)")
+            LabeledContent("Transfers", value: "\(preview.transferCount)")
+            LabeledContent("Accounts with a closing balance", value: "\(preview.closingCount)")
+            if let first = preview.firstDay, let last = preview.lastDay {
+                LabeledContent("Days", value: PeriodText.range(first, last))
+            }
+            LabeledContent("Currencies", value: preview.currencies.joined(separator: ", "))
+        }
+        if !preview.unlistedAccounts.isEmpty {
+            Section {
+                ForEach(preview.unlistedAccounts, id: \.self) { account in
+                    LabeledContent(account.name, value: account.currency)
+                }
+            } header: {
+                Text("Accounts without a closing balance (\(preview.unlistedAccounts.count))")
+            } footer: {
+                Text(
+                    (preview.closingCount == 0 ? "This file has no closing balances, so this is every account in it. " : "")
+                    + "These accounts are used by transactions and missing from the file's closing balances, so their opening balances cannot be worked out. Each is imported archived, opening at zero, and stays out of the account list and the total."
+                )
+            }
+        }
+        if !preview.invalidRows.isEmpty {
+            Section {
+                ForEach(preview.invalidRows.prefix(5), id: \.ordinal) { row in
+                    Text("Row \(row.ordinal): \(row.reason)")
+                        .font(.footnote)
+                }
+                if preview.invalidRows.count > 5 {
+                    Text("and \(preview.invalidRows.count - 5) more")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Rows that will be skipped (\(preview.invalidRows.count))")
+            } footer: {
+                Text("Skipped rows are kept in the import record. Balances are still matched to the closing table.")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func options(_ export: LegacyExport) -> some View {
+        let required = CurrencyCode.isValid(reportingCurrency)
+            ? ImportPlanner.requiredRates(export, reportingCurrency: reportingCurrency) : []
+        Section {
+            HStack {
+                Text("Default currency")
+                Spacer()
+                TextField("USD", text: $currency)
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .frame(maxWidth: 120)
+                    .accessibilityIdentifier("import-currency")
+            }
+            if let cutoff {
+                DatePicker(
+                    "Balances are as of",
+                    selection: Binding(get: { cutoff.date }, set: { self.cutoff = LedgerDay(date: $0) }),
+                    displayedComponents: .date
+                )
+                .accessibilityIdentifier("import-cutoff")
+            } else {
+                LabeledContent("Balances are as of") {
+                    Button("Choose a day") { cutoff = model.today }
+                }
+            }
+        } header: {
+            Text("Options")
+        } footer: {
+            if preview.lastDay == nil {
+                Text("Totals and reports use the default currency. This file has no dated transactions, so choose the day its closing balances were true, usually the day you exported.")
+            } else if preview.closingCount == 0 {
+                Text("Totals and reports use the default currency. This file has no closing balances to work back from, so its accounts and the recorded balance all open at zero. The day only dates the import. The latest day in the file is suggested.")
+            } else {
+                Text("Totals and reports use the default currency. The closing balances in the file are taken as true at the end of the chosen day. The latest day in the file is suggested. Change it if you exported later.")
+            }
+        }
+
+        if !required.isEmpty {
+            Section {
+                ForEach(required, id: \.self) { code in
+                    HStack {
+                        Text("1 \(code) =")
+                        TextField("0", text: Binding(
+                            get: { rates.text(for: code, in: reportingCurrency) },
+                            set: { rates.setText($0, for: code, in: reportingCurrency) }
+                        ))
+                        .keyboardType(.decimalPad)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("import-rate-\(code)")
+                        Text(reportingCurrency).foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Exchange rates")
+            } footer: {
+                Text("Used once, to value balances and entries in other currencies on the chosen day.")
+            }
+        }
+
+        Section {
+            if let cutoff, let options = importOptions(required),
+               let value = try? ImportPlanner.cutoffValue(export, options: options) {
+                // Naming the day shows which one the import will use before it is committed.
+                // The title is built as plain text: a localized key would group the year's digits.
+                let title: String = "Total on \(PeriodText.longDay(cutoff)) \(cutoff.year)"
+                LabeledContent(title, value: AmountFormat.string(value, currency: reportingCurrency))
+            }
+            Button(isImporting ? "Importing…" : "Import") {
+                commit(export, required)
+            }
+            .frame(maxWidth: .infinity)
+            .disabled(cutoff == nil)
+        } footer: {
+            if let problem {
+                Text(problem).foregroundStyle(Theme.expense)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func finished(_ count: Int) -> some View {
+        Section {
+            Label("Imported \(count) entries", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(Theme.income)
+            Text("Compare the account balances with 1Money. If something is off, delete the data in Settings and import again with a different day or rates.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// The options as entered, or nil while no balance day is set.
+    private func importOptions(_ required: [String]) -> ImportOptions? {
+        guard let cutoff else { return nil }
+        return ImportOptions(
+            reportingCurrency: reportingCurrency, cutoffDay: cutoff,
+            rates: rates.rates(for: required, in: reportingCurrency)
+        )
+    }
+
+    private func read(_ url: URL) {
+        problem = nil
+        isReading = true
+        Task {
+            let result = await ImportView.load(url)
+            isReading = false
+            switch result {
+            case .success(let file):
+                preview = file.preview
+                currency = file.preview.proposedReportingCurrency ?? model.snapshot.reportingCurrency
+                cutoff = file.preview.lastDay
+                export = file.export
+            case .failure(let failure):
+                problem = failure.message
+            }
+        }
+    }
+
+    private func commit(_ export: LegacyExport, _ required: [String]) {
+        guard !isImporting else { return }
+        guard let options = importOptions(required) else {
+            problem = "Choose the day these balances were true."
+            return
+        }
+        problem = nil
+        isImporting = true
+        let delay = model.importDelay
+        work = Task {
+            let planned = await ImportView.plan(export, options, delay: delay)
+            // Cancel and this commit both run on the main actor. A cancel lands either before
+            // this check, and nothing is saved, or after the commit below has finished.
+            guard !Task.isCancelled else { return }
+            isImporting = false
+            switch planned {
+            case .success(let batch):
+                do {
+                    try model.run(.importBatch(batch))
+                    imported = batch.entries.count
+                    model.period = .allTime
+                } catch {
+                    problem = AppModel.describe(error)
+                }
+            case .failure(let failure):
+                problem = failure.message
+            }
+        }
+    }
+
+    private struct LoadedFile: Sendable {
+        var export: LegacyExport
+        var preview: ImportPreview
+    }
+
+    /// Reads and decodes the file off the main actor, so the screen can show that it is
+    /// working. The security scope the Files picker grants is held for the whole read.
+    private nonisolated static func load(_ url: URL) async -> Result<LoadedFile, LaunchFailure> {
+        await Task.detached(priority: .userInitiated) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            do {
+                let export = try LegacyExport(data: try Data(contentsOf: url))
+                return .success(LoadedFile(export: export, preview: ImportPlanner.preview(export)))
+            } catch {
+                return .failure(LaunchFailure(message: AppModel.describe(error)))
+            }
+        }.value
+    }
+
+    /// Builds the records to save off the main actor. The store then commits them in one
+    /// transaction on the main actor, where it lives. `delay` holds the result back, the way
+    /// a large file would, so a check can cancel while this is still running.
+    private nonisolated static func plan(
+        _ export: LegacyExport, _ options: ImportOptions, delay: TimeInterval
+    ) async -> Result<ImportBatch, LaunchFailure> {
+        await Task.detached(priority: .userInitiated) {
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            do {
+                return .success(try ImportPlanner.plan(export, options: options))
+            } catch {
+                return .failure(LaunchFailure(message: AppModel.describe(error)))
+            }
+        }.value
+    }
+}
