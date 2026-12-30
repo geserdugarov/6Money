@@ -7,6 +7,12 @@ struct RootView: View {
     var body: some View {
         @Bindable var model = model
         TabView(selection: $model.tab) {
+            CategoriesView()
+                .tabItem { Label("Categories", systemImage: "chart.pie") }
+                .tag(AppTab.categories)
+            TransactionsView()
+                .tabItem { Label("Transactions", systemImage: "list.bullet.rectangle.portrait") }
+                .tag(AppTab.transactions)
             OverviewView()
                 .tabItem { Label("Overview", systemImage: "chart.bar.xaxis") }
                 .tag(AppTab.overview)
@@ -16,6 +22,9 @@ struct RootView: View {
         // closes those editors. The sheets below are closed by the model.
         .id(model.snapshot.ledgerID)
         .tint(Theme.ink)
+        .sheet(item: $model.entryRequest) { request in
+            EntrySheet(request: request)
+        }
         .sheet(isPresented: $model.showsSettings) {
             SettingsView()
         }

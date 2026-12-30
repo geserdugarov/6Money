@@ -1,0 +1,231 @@
+import LedgerCore
+import LedgerPresentation
+import SwiftUI
+
+/// Which category the category form edits. Nil creates one of `kind` under `parentID`.
+struct CategoryEditor: Identifiable {
+    let id = UUID()
+    var categoryID: UUID?
+    var kind: CategoryKind
+    var parentID: UUID?
+}
+
+/// Grids for choosing a color and a symbol.
+struct AppearancePicker: View {
+    @Binding var icon: String
+    @Binding var color: String
+    var icons: [String]
+    var isAccount: Bool
+
+    var body: some View {
+        Section("Color") {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 12) {
+                ForEach(Appearance.colors, id: \.self) { key in
+                    Button {
+                        color = key
+                    } label: {
+                        Circle()
+                            .fill(Theme.palette(key))
+                            .frame(width: 36, height: 36)
+                            .overlay {
+                                if color == key {
+                                    Image(systemName: "checkmark").font(.footnote.bold()).foregroundStyle(.white)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(key)
+                    .accessibilityAddTraits(color == key ? .isSelected : [])
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        Section("Icon") {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 12) {
+                ForEach(icons, id: \.self) { name in
+                    Button {
+                        icon = name
+                    } label: {
+                        IconTile(icon: name, color: icon == name ? color : "gray", size: 40, isAccount: isAccount)
+                            .opacity(icon == name ? 1 : 0.55)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(name)
+                    .accessibilityAddTraits(icon == name ? .isSelected : [])
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
+struct CategoryEditView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    var editor: CategoryEditor
+
+    @State private var name = ""
+    @State private var icon = Appearance.categoryIcons[0]
+    @State private var color = Appearance.colors[0]
+    @State private var problem: String?
+    @State private var loaded = false
+    @State private var child: CategoryEditor?
+
+    var body: some View {
+        let existing = editor.categoryID.flatMap(model.snapshot.category)
+        let parentID = existing?.parentID ?? editor.parentID
+        let parent = parentID.flatMap(model.snapshot.category)
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name", text: $name)
+                } footer: {
+                    if let problem {
+                        Text(problem).foregroundStyle(Theme.expense)
+                    } else if let parent {
+                        Text("A subcategory of \(parent.name).")
+                    }
+                }
+                AppearancePicker(icon: $icon, color: $color, icons: Appearance.categoryIcons, isAccount: false)
+                if let existing {
+                    if existing.parentID == nil {
+                        Section("Subcategories") {
+                            ForEach(model.snapshot.subcategories(of: existing.id, includeArchived: true)) { item in
+                                Button {
+                                    child = CategoryEditor(categoryID: item.id, kind: item.kind, parentID: existing.id)
+                                } label: {
+                                    HStack {
+                                        Text(item.name).foregroundStyle(item.isArchived ? .secondary : .primary)
+                                        Spacer()
+                                        if item.isArchived {
+                                            Text("Archived").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Button("Add subcategory") {
+                                child = CategoryEditor(categoryID: nil, kind: existing.kind, parentID: existing.id)
+                            }
+                        }
+                    }
+                    Section {
+                        Button(existing.isArchived ? "Restore category" : "Archive category") {
+                            if model.perform(.setCategoryArchived(existing.id, !existing.isArchived)) {
+                                dismiss()
+                            }
+                        }
+                    } footer: {
+                        Text("An archived category keeps its history. It is no longer offered for new entries.")
+                    }
+                }
+            }
+            .navigationTitle(title(existing, parent))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save(parentID: parentID) }
+                }
+            }
+            .sheet(item: $child) { editor in
+                CategoryEditView(editor: editor)
+            }
+            .onAppear {
+                guard !loaded else { return }
+                loaded = true
+                if let existing {
+                    name = existing.name
+                    icon = existing.icon
+                    color = existing.color
+                } else if let parent {
+                    icon = parent.icon
+                    color = parent.color
+                } else {
+                    let count = model.snapshot.categories.count
+                    icon = Appearance.categoryIcon(at: count)
+                    color = Appearance.color(at: count)
+                }
+            }
+        }
+    }
+
+    private func title(_ existing: LedgerCore.Category?, _ parent: LedgerCore.Category?) -> String {
+        if existing != nil {
+            return parent == nil ? "Edit category" : "Edit subcategory"
+        }
+        return parent == nil ? "New category" : "New subcategory"
+    }
+
+    private func save(parentID: UUID?) {
+        let draft = CategoryDraft(kind: editor.kind, parentID: parentID, name: name, icon: icon, color: color)
+        do {
+            if let id = editor.categoryID {
+                try model.run(.updateCategory(id, draft))
+            } else {
+                try model.run(.createCategory(draft))
+            }
+            dismiss()
+        } catch {
+            problem = AppModel.describe(error)
+        }
+    }
+}
+
+/// Every category of one kind, including archived ones, for editing.
+struct CategoryListView: View {
+    @Environment(AppModel.self) private var model
+    @State private var kind: CategoryKind = .expense
+    @State private var editor: CategoryEditor?
+
+    var body: some View {
+        List {
+            Picker("Type", selection: $kind) {
+                Text("Expenses").tag(CategoryKind.expense)
+                Text("Income").tag(CategoryKind.income)
+            }
+            .pickerStyle(.segmented)
+            .listRowSeparator(.hidden)
+
+            ForEach(model.snapshot.topLevelCategories(kind, includeArchived: true)) { category in
+                let children = model.snapshot.subcategories(of: category.id, includeArchived: true)
+                Button {
+                    editor = CategoryEditor(categoryID: category.id, kind: category.kind, parentID: nil)
+                } label: {
+                    HStack(spacing: 12) {
+                        IconTile(icon: category.icon, color: category.color, size: 36)
+                            .opacity(category.isArchived ? 0.45 : 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(category.name)
+                                .foregroundStyle(category.isArchived ? .secondary : .primary)
+                            if !children.isEmpty {
+                                Text(children.map(\.name).joined(separator: ", "))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        if category.isArchived {
+                            Text("Archived").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button("Add category") {
+                editor = CategoryEditor(categoryID: nil, kind: kind, parentID: nil)
+            }
+        }
+        .navigationTitle("Categories")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $editor) { editor in
+            CategoryEditView(editor: editor)
+        }
+    }
+}

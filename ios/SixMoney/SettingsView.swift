@@ -26,6 +26,9 @@ struct SettingsView: View {
                     } label: {
                         LabeledContent("Exchange rates", value: "\(snapshot.foreignCurrencies.count)")
                     }
+                    NavigationLink("Categories") {
+                        CategoryListView()
+                    }
                 }
 
                 Section {

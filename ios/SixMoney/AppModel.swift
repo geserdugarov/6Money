@@ -6,7 +6,20 @@ import Observation
 import SwiftUI
 
 enum AppTab: String, Hashable {
-    case overview
+    case categories, transactions, overview
+}
+
+/// A request to open the entry sheet, from any screen.
+struct EntryRequest: Identifiable {
+    enum Start {
+        /// Choose a category or account first, starting on the given type.
+        case pick(EntryKind, accountID: UUID?)
+        /// Go straight to the form.
+        case form(EntryForm)
+    }
+
+    let id = UUID()
+    var start: Start
 }
 
 struct LaunchFailure: Error {
@@ -30,6 +43,7 @@ final class AppModel {
     var scope: ReportScope = .all
     var today: LedgerDay
     var errorMessage: String?
+    var entryRequest: EntryRequest?
     var showsSettings = false
     var showsPeriodSheet = false
     /// A CSV named on the command line, opened in the import screen at launch.
@@ -50,7 +64,7 @@ final class AppModel {
         snapshot = store.snapshot
         today = LedgerDay.today()
         period = .month(containing: LedgerDay.today(), settings: PeriodSettings())
-        tab = .overview
+        tab = .transactions
         // A copy left behind when the app closed with the share sheet open.
         removeStagedExports()
     }
@@ -161,10 +175,17 @@ final class AppModel {
     /// The sheets this model presents close here. Every view's own state and the sheets it
     /// presents go with the tab view, which `RootView` rebuilds for each ledger.
     private func leaveReplacedLedger() {
+        entryRequest = nil
         showsSettings = false
         showsPeriodSheet = false
         launchImport = nil
         scope = .all
+    }
+
+    /// The account a new entry starts on: the one in scope, unless it is archived. Nil leaves
+    /// the choice to the starred account.
+    var newEntryAccountID: UUID? {
+        snapshot.entryAccountID(in: scope)
     }
 
     func refreshToday() {
@@ -241,6 +262,21 @@ final class AppModel {
         default: break
         }
         switch value(after: "-show") {
+        case "entry": entryRequest = EntryRequest(start: .pick(.expense, accountID: nil))
+        case "form":
+            var form = EntryForm(
+                kind: .expense, snapshot: snapshot, today: today,
+                categoryID: snapshot.topLevelCategories(.expense).first?.id
+            )
+            for key in [Keypad.Key.digit(1), .digit(2), .digit(5), .decimal, .digit(5)] {
+                form.press(key, in: snapshot)
+            }
+            entryRequest = EntryRequest(start: .form(form))
+        case "transfer":
+            entryRequest = EntryRequest(start: .form(EntryForm(
+                kind: .transfer, snapshot: snapshot, today: today,
+                counterAccountID: snapshot.activeAccounts.first { $0.currency != snapshot.reportingCurrency }?.id
+            )))
         case "period": showsPeriodSheet = true
         case "settings": showsSettings = true
         default: break
