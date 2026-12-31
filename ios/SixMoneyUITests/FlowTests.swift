@@ -1,0 +1,545 @@
+import UIKit
+import XCTest
+
+/// Drives the main flows in the Simulator against throwaway in-memory ledgers.
+/// `-ephemeral` starts empty and `-demo` starts from the fictional demo ledger.
+final class FlowTests: XCTestCase {
+    private let gap = "\u{00A0}"
+    private let minus = "\u{2212}"
+
+    @MainActor
+    private func launch(_ arguments: String...) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = arguments
+        app.launch()
+        return app
+    }
+
+    @MainActor
+    private func element(_ app: XCUIApplication, labelled label: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
+    @MainActor
+    private func button(_ app: XCUIApplication, startingWith prefix: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", prefix)).firstMatch
+    }
+
+    @MainActor
+    private func assertExists(_ element: XCUIElement, _ message: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(element.waitForExistence(timeout: 5), message, file: file, line: line)
+    }
+
+    /// Whether a button with this label prefix can be tapped. A row under a sheet stays in the
+    /// hierarchy, so existence alone does not say what the sheet offers.
+    @MainActor
+    private func offers(_ app: XCUIApplication, buttonStartingWith prefix: String) -> Bool {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", prefix)).allElementsBoundByIndex
+            .contains { $0.isHittable }
+    }
+
+    @MainActor
+    private func type(_ keys: String, on app: XCUIApplication) {
+        for key in keys {
+            app.buttons[key == "," ? "Decimal separator" : String(key)].tap()
+        }
+    }
+
+    @MainActor
+    func testFirstExpenseThenEditAndDelete() {
+        let app = launch("-ephemeral")
+
+        // An empty ledger offers to add an account.
+        app.buttons["Add an account"].tap()
+        app.textFields["Name"].tap()
+        app.textFields["Name"].typeText("Wallet")
+        app.buttons["Save"].tap()
+        assertExists(element(app, labelled: "Wallet, 0\(gap)$, default account"), "The new account is listed and starred")
+
+        // With one account there is nowhere to transfer to, so the account is not offered
+        // as its own destination.
+        app.tabBars.buttons["Transactions"].tap()
+        app.buttons["Add entry"].tap()
+        app.buttons["TRANSFER"].tap()
+        assertExists(
+            app.staticTexts["A transfer needs a second account. Add one on the Accounts tab."],
+            "A one-account ledger offers no transfer"
+        )
+        XCTAssertFalse(offers(app, buttonStartingWith: "Wallet"), "The only account is not a destination")
+
+        // Add a category from the entry sheet and record an expense in it.
+        app.buttons["EXPENSE"].tap()
+        app.buttons["New category"].tap()
+        app.textFields["Name"].tap()
+        app.textFields["Name"].typeText("Food")
+        app.buttons["Save"].tap()
+        app.buttons["Food"].tap()
+        type("12,5", on: app)
+        XCTAssertEqual(app.staticTexts["entry-amount"].label, "12,5\(gap)$")
+        app.buttons["Save"].tap()
+
+        // The row says what kind of entry it is and signs the amount, so it reads without color.
+        let row = button(app, startingWith: "Expense, Food, Wallet")
+        assertExists(row, "The expense appears in Transactions")
+        XCTAssertEqual(row.label, "Expense, Food, Wallet, \(minus)12,50\(gap)$")
+        assertExists(app.staticTexts["\(minus)12,50\(gap)$"], "The sign is on screen too")
+        assertExists(element(app, labelled: "Ending balance, \(minus)12,50\(gap)$"), "The period card follows the entry")
+
+        app.tabBars.buttons["Accounts"].tap()
+        assertExists(element(app, labelled: "Wallet, \(minus)12,50\(gap)$, default account"), "The balance follows the entry")
+
+        // Edit the amount.
+        app.tabBars.buttons["Transactions"].tap()
+        row.tap()
+        app.buttons["Clear"].tap()
+        type("20", on: app)
+        app.buttons["Save"].tap()
+        assertExists(button(app, startingWith: "Expense, Food, Wallet, \(minus)20\(gap)$"), "The edited amount is shown")
+
+        // Delete it.
+        button(app, startingWith: "Expense, Food, Wallet").tap()
+        app.buttons["Delete entry"].tap()
+        app.buttons["Delete"].tap()
+        assertExists(app.staticTexts["No entries in this period."], "The list is empty after the delete")
+        app.tabBars.buttons["Accounts"].tap()
+        assertExists(element(app, labelled: "Wallet, 0\(gap)$, default account"), "The balance returns to zero")
+    }
+
+    @MainActor
+    func testCrossCurrencyTransferBalanceAndStar() {
+        let app = launch("-demo", "-tab", "accounts")
+
+        button(app, startingWith: "Cash, 114,30").tap()
+        app.buttons["account-action-Transfer"].tap()
+        // The source is fixed, so it is not among the destinations.
+        assertExists(button(app, startingWith: "Trip fund"), "Other accounts are offered")
+        XCTAssertFalse(offers(app, buttonStartingWith: "Cash"), "The source is not offered as the destination")
+        button(app, startingWith: "Trip fund").tap()
+        assertExists(app.buttons["Account, Cash"], "The transfer leaves the account it was started from")
+        assertExists(app.buttons["Receiving account, Trip fund"], "It goes to the chosen account")
+
+        // Different currencies ask for both amounts.
+        type("55", on: app)
+        app.buttons["Received amount"].tap()
+        type("50", on: app)
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["59,30\(gap)$"], "The source balance drops by the sent amount")
+
+        // Balance posts the difference as an adjustment. The field starts at the balance.
+        app.buttons["account-action-Balance"].tap()
+        let field = app.textFields["Actual balance"]
+        assertExists(field, "The balance field opens")
+        XCTAssertEqual(field.value as? String, "59,3", "The field starts at the balance through the chosen day")
+        field.typeText("1")
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["59,31\(gap)$"], "The balance matches what was typed")
+
+        // The star moves the default account.
+        app.buttons["Make default account"].tap()
+        app.buttons["account-action-Transactions"].tap()
+        assertExists(element(app, labelled: "Cash, 59\(gap)$"), "Transactions opens scoped to the account")
+        assertExists(button(app, startingWith: "Balance adjustment, Cash, +0,01"), "The adjustment is listed")
+        assertExists(
+            button(app, startingWith: "Transfer from Cash to Trip fund, \(minus)55"),
+            "The transfer is listed from the source side"
+        )
+
+        app.tabBars.buttons["Accounts"].tap()
+        assertExists(element(app, labelled: "Cash, 59,31\(gap)$, default account"), "Cash is now the default")
+        assertExists(element(app, labelled: "Trip fund, 261\(gap)€"), "The destination received its own amount")
+    }
+
+    @MainActor
+    func testChangingTransferSourceCurrencyClearsTheAmount() {
+        let app = launch("-demo", "-tab", "transactions", "-show", "transfer")
+        type("5", on: app)
+        app.buttons["Received amount"].tap()
+        type("7", on: app)
+        app.buttons["Account, Everyday card"].tap()
+        app.buttons["Trip fund"].tap()
+        XCTAssertEqual(app.buttons["Sent amount"].value as? String, "7")
+        XCTAssertEqual(app.buttons["Received amount"].value as? String, "5")
+        app.buttons["Save"].tap()
+
+        button(app, startingWith: "Transfer from Trip fund to Everyday card, 7").tap()
+        app.buttons["Account, Trip fund"].tap()
+        app.buttons["Cash"].tap()
+        XCTAssertEqual(app.staticTexts["entry-amount"].label, "0\(gap)$")
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["Enter an amount greater than zero."], "The old euro amount cannot be saved in dollars")
+        type("5", on: app)
+        app.buttons["Save"].tap()
+        assertExists(button(app, startingWith: "Transfer from Cash to Everyday card, 5"), "The new dollar amount is saved")
+    }
+
+    /// A fictional export from the package's test fixtures.
+    private func fixture(_ name: String) -> URL {
+        Fixture.url(name)
+    }
+
+    /// 1 ÷ 12 × 1,5 is exactly 0,125. Rounding the quotient before the product used to save
+    /// it as 0,12.
+    @MainActor
+    func testKeypadChainRoundsOnceAtItsEnd() {
+        let app = launch("-demo", "-tab", "transactions", "-show", "entry")
+        app.buttons["Groceries"].tap()
+        let chain = ["1", "Divide", "1", "2", "Multiply", "1", "Decimal separator", "5"]
+        for key in chain + ["Equals"] {
+            app.buttons[key].tap()
+        }
+        XCTAssertEqual(app.staticTexts["entry-amount"].label, "0,13\(gap)$", "The equals key rounds the exact result")
+
+        // Save takes the same amount from a chain that is still open.
+        app.buttons["Clear"].tap()
+        for key in chain {
+            app.buttons[key].tap()
+        }
+        app.buttons["Save"].tap()
+        assertExists(
+            button(app, startingWith: "Expense, Groceries, Everyday card, \(minus)0,13\(gap)$"),
+            "The expense is booked at thirteen cents"
+        )
+    }
+
+    /// A file with balances and no dated rows cannot suggest a day, so Import waits for one.
+    @MainActor
+    func testBalancesOnlyImportAsksForTheDay() {
+        let app = launch("-ephemeral", "-importFile", fixture("legacy-balances.csv").path)
+
+        assertExists(app.staticTexts["Accounts with a closing balance"], "The file summary is shown")
+        let commit = app.buttons["Import"]
+        assertExists(commit, "The import button is shown")
+        XCTAssertFalse(commit.isEnabled, "Import waits for the balance day")
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Total on ")).firstMatch.exists,
+            "No day is assumed"
+        )
+
+        // The row reads as one button: its caption, then the action.
+        XCTAssertEqual(button(app, startingWith: "Balances are as of").label, "Balances are as of, Choose a day")
+        button(app, startingWith: "Balances are as of").tap()
+        assertExists(
+            app.staticTexts.matching(NSPredicate(
+                format: "label BEGINSWITH %@ AND label ENDSWITH %@", "Total on ", ", 17,50\(gap)$"
+            )).firstMatch,
+            "The chosen day is named and the balances are totalled for it"
+        )
+        XCTAssertTrue(commit.isEnabled, "Import is available once a day is set")
+        commit.tap()
+        assertExists(app.staticTexts["Imported 0 entries"], "The balances are saved without entries")
+        app.buttons["Done"].tap()
+        assertExists(button(app, startingWith: "Stage tin, 5\(gap)$"), "The first account opens at its balance")
+        assertExists(button(app, startingWith: "Prop jar, 12,50\(gap)$"), "So does the second")
+    }
+
+    @MainActor
+    func testImportOfTheFictionalExport() {
+        let app = launch("-ephemeral", "-importFile", fixture("legacy-ledger.csv").path, "-importDelay", "4")
+
+        assertExists(app.staticTexts["Accounts with a closing balance"], "The file summary is shown")
+        let rate = app.textFields["import-rate-EUR"]
+        assertExists(rate, "A rate is asked for the foreign currency")
+        rate.tap()
+        rate.typeText("1.25")
+        let commit = app.buttons["Import"]
+        if !commit.isHittable {
+            app.swipeUp()
+        }
+        // The balance day starts at the latest day in the file, not at today.
+        assertExists(app.staticTexts["Total on 2 March 2024, 17,50\(gap)$"], "The file's latest day is suggested")
+        commit.tap()
+        assertExists(app.buttons["Importing…"], "The batch is being prepared")
+        XCTAssertFalse(app.textFields["import-currency"].isEnabled)
+        XCTAssertFalse(app.datePickers["import-cutoff"].isEnabled)
+        XCTAssertFalse(rate.isEnabled)
+        XCTAssertTrue(app.buttons["Cancel"].isEnabled)
+        assertExists(app.staticTexts["Imported 4 entries"], "The import reports what it saved")
+        app.buttons["Done"].tap()
+
+        // Closing balances match the file, and the total uses the rate.
+        assertExists(button(app, startingWith: "Pocket EUR, 6\(gap)€"), "The first account closes at the file's balance")
+        assertExists(button(app, startingWith: "Envelope USD, 10\(gap)$"), "The second account closes at the file's balance")
+        assertExists(app.staticTexts["17,50\(gap)$"], "The total values the foreign balance at the rate")
+
+        app.tabBars.buttons["Transactions"].tap()
+        assertExists(element(app, labelled: "Starting balance, 6,50\(gap)$"), "The opening value is inferred")
+        assertExists(element(app, labelled: "Ending balance, 17,50\(gap)$"), "The ending value matches the total")
+    }
+
+    @MainActor
+    func testScheduledIncomeStaysOutOfCurrentBalances() {
+        let app = launch("-ephemeral", "-importFile", fixture("legacy-scheduled.csv").path)
+        app.buttons["Import"].tap()
+        assertExists(app.staticTexts["Imported 2 entries"], "Both entries are saved")
+        app.buttons["Done"].tap()
+        assertExists(element(app, labelled: "All accounts, 90\(gap)$"), "The header excludes future income")
+        let account = button(app, startingWith: "Jar, 90\(gap)$")
+        assertExists(account, "The row shows today's balance")
+        account.tap()
+        assertExists(app.staticTexts["90\(gap)$"], "The account card agrees")
+        app.buttons["account-action-Balance"].tap()
+        XCTAssertEqual(app.textFields["Actual balance"].value as? String, "90")
+        app.buttons["Cancel"].tap()
+        app.buttons["account-action-Transactions"].tap()
+        assertExists(element(app, labelled: "Jar, 90\(gap)$"), "The scoped header agrees")
+        assertExists(element(app, labelled: "Ending balance, 180\(gap)$"), "All time includes future income")
+    }
+
+    /// Replaces the default currency on the import screen.
+    @MainActor
+    private func setImportCurrency(_ code: String, on app: XCUIApplication) {
+        let field = app.textFields["import-currency"]
+        // Back to the top of the form. Further down the field can sit under the navigation
+        // bar, where it still counts as hittable and a tap does not reach it.
+        let top = app.staticTexts["Accounts with a closing balance"]
+        for _ in 0..<4 where !(top.exists && top.isHittable) {
+            app.swipeDown()
+        }
+        // A tap at the right edge puts the cursor after the code.
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + code)
+        XCTAssertEqual(field.value as? String, code)
+    }
+
+    @MainActor
+    private func scroll(_ app: XCUIApplication, to element: XCUIElement) {
+        for _ in 0..<4 where !(element.exists && element.isHittable) {
+            app.swipeUp()
+        }
+    }
+
+    /// 1.25 typed as USD per EUR used to stay in the field as JPY per EUR, and the import
+    /// then valued everything with it.
+    @MainActor
+    func testImportRateBelongsToItsDefaultCurrency() {
+        let app = launch("-ephemeral", "-importFile", fixture("legacy-ledger.csv").path)
+        let rate = app.textFields["import-rate-EUR"]
+        assertExists(rate, "A rate is asked for the foreign currency")
+        rate.tap()
+        rate.typeText("1.25")
+        let dollars = app.staticTexts["Total on 2 March 2024, 17,50\(gap)$"]
+        scroll(app, to: dollars)
+        assertExists(dollars, "The balances are totalled at the typed rate")
+
+        // In yen both currencies of the file are foreign, and neither has a rate yet.
+        setImportCurrency("JPY", on: app)
+        scroll(app, to: app.buttons["Import"])
+        assertExists(app.textFields["import-rate-USD"], "The dollar now needs a rate too")
+        XCTAssertEqual(rate.value as? String, "0", "The euro field is empty: only its placeholder shows")
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Total on ")).firstMatch.exists,
+            "No total is shown without rates"
+        )
+        app.buttons["Import"].tap()
+        assertExists(
+            app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Enter a rate for ")).firstMatch,
+            "The import asks for a missing rate"
+        )
+
+        // Back in dollars the quote that was typed for dollars is there again.
+        setImportCurrency("USD", on: app)
+        scroll(app, to: app.buttons["Import"])
+        XCTAssertEqual(rate.value as? String, "1.25")
+        assertExists(dollars, "The total is back")
+        app.buttons["Import"].tap()
+        assertExists(app.staticTexts["Imported 4 entries"], "The import goes through in dollars")
+        app.buttons["Done"].tap()
+        assertExists(app.staticTexts["17,50\(gap)$"], "The total uses the dollar rate")
+    }
+
+    /// Cancel used to close the sheet while the import went on and saved the file afterwards.
+    /// `-importDelay` keeps the import preparing long enough to cancel it there.
+    @MainActor
+    func testCancelDuringImportSavesNothing() {
+        let app = launch("-ephemeral", "-importFile", fixture("legacy-balances.csv").path, "-importDelay", "5")
+        assertExists(app.staticTexts["Accounts with a closing balance"], "The file summary is shown")
+        button(app, startingWith: "Balances are as of").tap()
+        app.buttons["Import"].tap()
+        assertExists(app.buttons["Importing…"], "The import is under way")
+        app.buttons["Cancel"].tap()
+        assertExists(app.staticTexts["No accounts yet"], "The sheet closes on the empty ledger")
+
+        // Wait past the moment the import would have been saved.
+        XCTAssertFalse(
+            button(app, startingWith: "Stage tin").waitForExistence(timeout: 6), "Nothing is saved after Cancel"
+        )
+        XCTAssertTrue(app.staticTexts["No accounts yet"].exists, "The ledger is still empty")
+
+        // The same file still imports when it is left to finish.
+        app.terminate()
+        let again = launch("-ephemeral", "-importFile", fixture("legacy-balances.csv").path, "-importDelay", "1")
+        button(again, startingWith: "Balances are as of").tap()
+        again.buttons["Import"].tap()
+        assertExists(again.staticTexts["Imported 0 entries"], "An import that is not canceled is saved")
+    }
+
+    /// An account that only transactions name is imported archived at zero. The preview says
+    /// so before the one import the ledger takes.
+    @MainActor
+    func testImportDisclosesAccountsWithoutAClosingBalance() {
+        let app = launch("-ephemeral", "-importFile", fixture("legacy-unlisted.csv").path)
+        let header = app.staticTexts.matching(
+            NSPredicate(format: "label ==[c] %@", "Accounts without a closing balance (1)")
+        ).firstMatch
+        scroll(app, to: header)
+        assertExists(header, "The preview counts the accounts it cannot match")
+        assertExists(element(app, labelled: "Loan box, USD"), "It names the account and its currency")
+        assertExists(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "imported archived, opening at zero")).firstMatch,
+            "It says how the account is imported"
+        )
+
+        scroll(app, to: app.buttons["Import"])
+        app.buttons["Import"].tap()
+        assertExists(app.staticTexts["Imported 2 entries"], "The import reports what it saved")
+        app.buttons["Done"].tap()
+        assertExists(button(app, startingWith: "Stage wallet, 30\(gap)$"), "The listed account closes at its balance")
+        assertExists(app.buttons["Archived (1)"], "The unlisted account is archived")
+    }
+
+    /// A file without a closing table states no balances. The recorded balance used to open
+    /// at the reverse of the file's entries, so as to end at a zero nobody had stated.
+    @MainActor
+    func testFileWithoutClosingBalancesStartsFromZero() {
+        let app = launch("-ephemeral", "-importFile", fixture("legacy-no-closings.csv").path)
+        assertExists(app.staticTexts["Accounts with a closing balance"], "The file summary is shown")
+        scroll(app, to: app.buttons["Import"])
+        assertExists(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "all open at zero")).firstMatch,
+            "The preview says where the balances start"
+        )
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Total on ")).firstMatch.exists,
+            "No total is made up for a file without balances"
+        )
+        app.buttons["Import"].tap()
+        assertExists(app.staticTexts["Imported 1 entries"], "The import reports what it saved")
+        app.buttons["Done"].tap()
+        assertExists(app.buttons["Archived (1)"], "The account is archived")
+
+        app.tabBars.buttons["Transactions"].tap()
+        app.buttons["Period"].tap()
+        app.buttons["All time"].tap()
+        assertExists(button(app, startingWith: "Expense, Props, Stage wallet, \(minus)5"), "The expense is listed")
+        assertExists(element(app, labelled: "Starting balance, 0\(gap)$"), "The recorded balance starts at zero")
+        assertExists(element(app, labelled: "Ending balance, \(minus)5\(gap)$"), "It ends where the account does")
+    }
+
+    /// A trailing comma on the balance header and on its rows. They used to be set aside as
+    /// bad transactions, and the account was imported archived at zero.
+    @MainActor
+    func testBalanceTableWithTrailingCommasIsRefused() {
+        let app = launch("-ephemeral", "-importFile", fixture("legacy-trailing-commas.csv").path)
+        assertExists(
+            app.staticTexts.matching(
+                NSPredicate(format: "label BEGINSWITH %@", "The balance table needs a recognized header")
+            ).firstMatch,
+            "The import screen says what is wrong with the file"
+        )
+        XCTAssertFalse(app.buttons["Import"].exists, "There is nothing to import")
+        XCTAssertTrue(app.buttons["Choose CSV file"].exists, "Another file can be chosen")
+    }
+
+    @MainActor
+    func testSearchAndPeriod() {
+        let app = launch("-demo", "-tab", "transactions")
+        let year = Calendar(identifier: .gregorian).component(.year, from: Date())
+
+        app.buttons["Period"].tap()
+        button(app, startingWith: "Year, ").tap()
+        XCTAssertEqual(app.buttons["Period"].value as? String, "YEAR \(year)")
+        app.buttons["Previous period"].tap()
+        XCTAssertEqual(app.buttons["Period"].value as? String, "YEAR \(year - 1)")
+        app.buttons["Next period"].tap()
+
+        app.buttons["Period"].tap()
+        app.buttons["All time"].tap()
+        XCTAssertEqual(app.buttons["Period"].value as? String, "ALL TIME")
+
+        app.buttons["Search"].tap()
+        app.textFields["Note, category, or account"].typeText("dentist")
+        assertExists(button(app, startingWith: "Expense, Health, Everyday card, Dentist"), "Search finds the note")
+        XCTAssertFalse(button(app, startingWith: "Expense, Groceries").exists, "Other entries are filtered out")
+
+        app.buttons["Settings"].tap()
+        app.buttons["Delete all data"].tap()
+        app.buttons["Delete everything"].tap()
+        assertExists(app.buttons["Search"], "Reset closes Settings and search")
+        XCTAssertFalse(app.textFields["Note, category, or account"].exists)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        assertExists(app.staticTexts["No entries in this period."], "The new ledger has no filter")
+        app.buttons["Search"].tap()
+        XCTAssertEqual(app.textFields["Note, category, or account"].value as? String, "Note, category, or account")
+    }
+
+    /// The mean brightness of an image, from 0 for black to 1 for white.
+    static func brightness(of image: UIImage) -> Double {
+        let side = 24
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let source = image.cgImage,
+              let context = CGContext(
+                  data: &pixels, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+              ) else { return 0.5 }
+        context.interpolationQuality = .high
+        context.draw(source, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var total = 0.0
+        for index in stride(from: 0, to: pixels.count, by: 4) {
+            total += 0.2126 * Double(pixels[index]) + 0.7152 * Double(pixels[index + 1])
+                + 0.0722 * Double(pixels[index + 2])
+        }
+        return total / Double(side * side) / 255
+    }
+
+    /// Opens every screen from the demo ledger and keeps a screenshot of each, in light and dark
+    /// and with the system's largest text size requested.
+    @MainActor
+    func testEveryScreenOpens() {
+        continueAfterFailure = true
+        let screens: [(name: String, arguments: [String], marker: String)] = [
+            ("accounts", ["-tab", "accounts"], "Everyday card"),
+            ("categories", ["-tab", "categories"], "Expenses"),
+            ("transactions", ["-tab", "transactions"], "Starting balance"),
+            ("overview", ["-tab", "overview"], "Net change"),
+            ("entry-picker", ["-tab", "transactions", "-show", "entry"], "EXPENSE"),
+            ("entry-form", ["-tab", "transactions", "-show", "form"], "Category, Groceries"),
+            ("transfer-form", ["-tab", "transactions", "-show", "transfer"], "Received amount"),
+            ("period", ["-tab", "transactions", "-show", "period"], "Select range"),
+            ("settings", ["-tab", "accounts", "-show", "settings"], "Default currency"),
+        ]
+        let variants: [(name: String, isDark: Bool, arguments: [String])] = [
+            ("light", false, ["-appearance", "light"]),
+            ("dark", true, ["-appearance", "dark"]),
+            ("large-text", false, [
+                "-appearance", "light",
+                "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+            ]),
+        ]
+
+        for variant in variants {
+            for screen in screens {
+                let app = XCUIApplication()
+                app.launchArguments = ["-demo"] + screen.arguments + variant.arguments
+                app.launch()
+                let marker = app.descendants(matching: .any)
+                    .matching(NSPredicate(format: "label CONTAINS %@", screen.marker)).firstMatch
+                XCTAssertTrue(
+                    marker.waitForExistence(timeout: 5),
+                    "\(screen.name) shows \(screen.marker) in \(variant.name)"
+                )
+                let screenshot = app.screenshot()
+                let brightness = FlowTests.brightness(of: screenshot.image)
+                if variant.isDark {
+                    XCTAssertLessThan(brightness, 0.35, "\(screen.name) is dark in \(variant.name)")
+                } else {
+                    XCTAssertGreaterThan(brightness, 0.65, "\(screen.name) is light in \(variant.name)")
+                }
+                let attachment = XCTAttachment(screenshot: screenshot)
+                attachment.name = "\(screen.name)-\(variant.name)"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+        }
+    }
+}

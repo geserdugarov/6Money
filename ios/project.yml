@@ -42,16 +42,35 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.finance
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+  SixMoneyUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: SixMoneyUITests
+        type: syncedFolder
+    dependencies:
+      - target: SixMoney
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SIXMONEY_BUNDLE_ID).uitests
+        DEVELOPMENT_TEAM: $(SIXMONEY_TEAM)
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: SixMoney
 schemes:
   SixMoney:
     build:
       targets:
         SixMoney: all
+        SixMoneyUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
+        - SixMoneyUITests
         - package: SixMoneyPackage/LedgerCoreTests
         - package: SixMoneyPackage/LedgerStoreTests
         - package: SixMoneyPackage/OneMoneyCSVTests

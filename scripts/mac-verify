@@ -1,0 +1,52 @@
+#!/bin/sh
+# Generates the Xcode project and runs the package and UI tests on an iPhone simulator.
+# Screenshots and a summary land in the ignored build/mac-report/.
+#
+#   scripts/mac-verify                 use the first available iPhone simulator
+#   SIMULATOR_ID=<udid> scripts/mac-verify
+set -eu
+cd "$(dirname "$0")/.."
+
+scripts/verify
+
+xcodegen generate --spec ios/project.yml
+resolved_dir=ios/SixMoney.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+mkdir -p "$resolved_dir"
+cp Package.resolved "$resolved_dir/Package.resolved"
+
+simulator="${SIMULATOR_ID:-}"
+if [ -z "$simulator" ]; then
+  simulator=$(xcrun simctl list devices available | sed -n 's/^ *iPhone [^(]*(\([0-9A-F-]\{36\}\)).*/\1/p' | head -n 1)
+fi
+if [ -z "$simulator" ]; then
+  echo "No iPhone simulator is available. Install one in Xcode > Settings > Components." >&2
+  exit 1
+fi
+
+report=build/mac-report
+rm -rf "$report"
+mkdir -p "$report"
+
+status=0
+xcodebuild -project ios/SixMoney.xcodeproj -scheme SixMoney -disableAutomaticPackageResolution \
+  -destination "platform=iOS Simulator,id=$simulator" \
+  -derivedDataPath build/DerivedData -resultBundlePath "$report/result.xcresult" \
+  test > "$report/xcodebuild.log" 2>&1 || status=$?
+
+grep -E "Test Case .* (passed|failed)|Test run with|error:|\*\* TEST" "$report/xcodebuild.log" > "$report/summary.txt" || true
+
+# Export the screenshots the UI tests attached and give them their screen names.
+raw="$report/attachments"
+if xcrun xcresulttool export attachments --path "$report/result.xcresult" --output-path "$raw" > /dev/null 2>&1; then
+  mkdir -p "$report/screenshots"
+  plutil -convert xml1 -o - "$raw/manifest.json" 2> /dev/null \
+    | sed -n 's/.*<string>\(.*\)<\/string>.*/\1/p' \
+    | awk '/^[0-9A-F-]*\.png$/ { file = $0 } /_[0-9]+_[0-9A-F-]*\.png$/ { name = $0; sub(/_[0-9]+_[0-9A-F-]*\.png$/, ".png", name); if (file != "") print file "\t" name; file = "" }' \
+    | while IFS="$(printf '\t')" read -r file name; do
+        [ -f "$raw/$file" ] && mv "$raw/$file" "$report/screenshots/$name"
+      done
+fi
+
+tail -n 5 "$report/summary.txt"
+echo "Report: $report (summary.txt, screenshots/, xcodebuild.log)"
+exit "$status"
