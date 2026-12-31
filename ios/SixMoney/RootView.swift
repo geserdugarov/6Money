@@ -7,6 +7,9 @@ struct RootView: View {
     var body: some View {
         @Bindable var model = model
         TabView(selection: $model.tab) {
+            AccountsView()
+                .tabItem { Label("Accounts", systemImage: "wallet.bifold") }
+                .tag(AppTab.accounts)
             CategoriesView()
                 .tabItem { Label("Categories", systemImage: "chart.pie") }
                 .tag(AppTab.categories)

@@ -6,7 +6,7 @@ import Observation
 import SwiftUI
 
 enum AppTab: String, Hashable {
-    case categories, transactions, overview
+    case accounts, categories, transactions, overview
 }
 
 /// A request to open the entry sheet, from any screen.
@@ -64,7 +64,7 @@ final class AppModel {
         snapshot = store.snapshot
         today = LedgerDay.today()
         period = .month(containing: LedgerDay.today(), settings: PeriodSettings())
-        tab = .transactions
+        tab = store.snapshot.accounts.isEmpty ? .accounts : .transactions
         // A copy left behind when the app closed with the share sheet open.
         removeStagedExports()
     }
@@ -226,6 +226,12 @@ final class AppModel {
     /// file and stays where the user put it.
     func removeStagedExports() {
         try? FileManager.default.removeItem(at: AppModel.exportFolder)
+    }
+
+    func showTransactions(of accountID: UUID) {
+        scope = .account(accountID)
+        period = .allTime
+        tab = .transactions
     }
 
     func stepPeriod(_ direction: Int) {

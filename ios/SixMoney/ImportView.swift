@@ -280,6 +280,7 @@ struct ImportView: View {
                     try model.run(.importBatch(batch))
                     imported = batch.entries.count
                     model.period = .allTime
+                    model.tab = .accounts
                 } catch {
                     problem = AppModel.describe(error)
                 }

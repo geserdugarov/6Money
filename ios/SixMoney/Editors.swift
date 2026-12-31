@@ -2,6 +2,12 @@ import LedgerCore
 import LedgerPresentation
 import SwiftUI
 
+/// Which account the account form edits. Nil creates one.
+struct AccountEditor: Identifiable {
+    let id = UUID()
+    var accountID: UUID?
+}
+
 /// Which category the category form edits. Nil creates one of `kind` under `parentID`.
 struct CategoryEditor: Identifiable {
     let id = UUID()
@@ -55,6 +61,107 @@ struct AppearancePicker: View {
                 }
             }
             .padding(.vertical, 4)
+        }
+    }
+}
+
+struct AccountEditView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    var editor: AccountEditor
+
+    @State private var name = ""
+    @State private var currency = ""
+    @State private var icon = Appearance.accountIcons[0]
+    @State private var color = Appearance.colors[4]
+    @State private var problem: String?
+    @State private var loaded = false
+
+    var body: some View {
+        let existing = editor.accountID.flatMap(model.snapshot.account)
+        let currencyLocked = existing?.isCurrencyLocked ?? false
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name", text: $name)
+                    HStack {
+                        Text("Currency")
+                        Spacer()
+                        TextField("USD", text: $currency)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .disabled(currencyLocked)
+                            .foregroundStyle(currencyLocked ? .secondary : .primary)
+                            .frame(maxWidth: 120)
+                    }
+                } footer: {
+                    if let problem {
+                        Text(problem).foregroundStyle(Theme.expense)
+                    } else if currencyLocked {
+                        Text("An account that has held entries keeps its currency.")
+                    }
+                }
+                AppearancePicker(icon: $icon, color: $color, icons: Appearance.accountIcons, isAccount: true)
+                if let existing {
+                    Section {
+                        if !existing.isArchived, !existing.isDefault {
+                            Button("Make default account") {
+                                if model.perform(.setDefaultAccount(existing.id)) {
+                                    dismiss()
+                                }
+                            }
+                        }
+                        Button(existing.isArchived ? "Restore account" : "Archive account") {
+                            if model.perform(.setAccountArchived(existing.id, !existing.isArchived)) {
+                                dismiss()
+                            }
+                        }
+                    } footer: {
+                        Text("An archived account keeps its history. It leaves the account lists and the total.")
+                    }
+                }
+            }
+            .navigationTitle(existing == nil ? "New account" : "Edit account")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save() }
+                }
+            }
+            .onAppear {
+                guard !loaded else { return }
+                loaded = true
+                if let existing {
+                    name = existing.name
+                    currency = existing.currency
+                    icon = existing.icon
+                    color = existing.color
+                } else {
+                    currency = model.snapshot.reportingCurrency
+                    icon = Appearance.accountIcon(at: model.snapshot.accounts.count)
+                    color = Appearance.color(at: model.snapshot.accounts.count + 4)
+                }
+            }
+        }
+    }
+
+    private func save() {
+        let draft = AccountDraft(
+            name: name, currency: currency.trimmingCharacters(in: .whitespaces).uppercased(), icon: icon, color: color
+        )
+        do {
+            if let id = editor.accountID {
+                try model.run(.updateAccount(id, draft))
+            } else {
+                try model.run(.createAccount(draft))
+            }
+            dismiss()
+        } catch {
+            problem = AppModel.describe(error)
         }
     }
 }
