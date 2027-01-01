@@ -50,6 +50,13 @@ targets:
         type: syncedFolder
     dependencies:
       - target: SixMoney
+      # A second connection to the app's ledger file, for what another writer changes.
+      - package: SixMoneyPackage
+        product: LedgerCore
+      - package: SixMoneyPackage
+        product: LedgerStore
+      - package: SixMoneyPackage
+        product: OneMoneyCSV
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(SIXMONEY_BUNDLE_ID).uitests
