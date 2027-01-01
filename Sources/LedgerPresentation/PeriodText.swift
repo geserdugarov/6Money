@@ -93,6 +93,7 @@ public struct PeriodOption: Sendable, Equatable, Identifiable {
     public var title: String
     public var subtitle: String
     public var badge: String
+    /// True for the one choice that names the days the reports cover.
     public var isSelected: Bool
     /// The period a tap selects. Nil when the choice needs a date picker first.
     public var period: Period?
@@ -100,6 +101,12 @@ public struct PeriodOption: Sendable, Equatable, Identifiable {
     public var id: String { kind.rawValue }
 
     /// The choices in the order the sheet lays them out.
+    ///
+    /// Week, Month and Year name the ones `today` falls in, and a tap selects those. Each is
+    /// marked only while it is the period in effect. After stepping back from 2027 to 2026
+    /// the reports cover a year that no tile offers, as with a day other than today. Select
+    /// range shows the first and last day of whatever is in effect, so it is the tile that
+    /// is marked then, and it opens on those days.
     public static func all(current: Period, today: LedgerDay, settings: PeriodSettings) -> [PeriodOption] {
         let week = Period.week(containing: today, settings: settings)
         let month = Period.month(containing: today, settings: settings)
@@ -111,9 +118,9 @@ public struct PeriodOption: Sendable, Equatable, Identifiable {
         switch current {
         case .allTime: selected = .allTime
         case .day(let day): selected = day == today ? .today : .selectDay
-        case .week: selected = .week
-        case .month: selected = .month
-        case .year: selected = .year
+        case .week: selected = current == week ? .week : .range
+        case .month: selected = current == month ? .month : .range
+        case .year: selected = current == year ? .year : .range
         case .range: selected = .range
         }
 

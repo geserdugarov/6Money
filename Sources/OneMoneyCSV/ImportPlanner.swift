@@ -291,15 +291,15 @@ public enum ImportPlanner {
             contributions += entry.reportingAmount
             rows.append(ReceiptRow(
                 id: ImportIdentity.recordID(tag: "receipt-row", fileDigest: digest, key: ["\(transaction.ordinal)"]),
-                ordinal: transaction.ordinal, fingerprint: transaction.fingerprint, outcome: .applied,
-                entryID: id, source: transaction.source, error: nil
+                ordinal: transaction.ordinal, day: transaction.day, fingerprint: transaction.fingerprint,
+                outcome: .applied, entryID: id, source: transaction.source, error: nil
             ))
         }
         for invalid in export.invalidRows {
             rows.append(ReceiptRow(
                 id: ImportIdentity.recordID(tag: "receipt-row", fileDigest: digest, key: ["\(invalid.ordinal)"]),
-                ordinal: invalid.ordinal, fingerprint: nil, outcome: .skippedWithError, entryID: nil,
-                source: invalid.source, error: invalid.reason
+                ordinal: invalid.ordinal, day: invalid.day, fingerprint: nil, outcome: .skippedWithError,
+                entryID: nil, source: invalid.source, error: invalid.reason
             ))
         }
         rows.sort { $0.ordinal < $1.ordinal }

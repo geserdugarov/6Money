@@ -78,22 +78,31 @@ public struct ResolvedEntry: Sendable, Equatable {
 }
 
 /// Every change to a ledger. The store commits each one in a single transaction.
+///
+/// A command that replaces or removes a record takes a `revision`: the revision the record had
+/// when its editor, or the row the command was sent from, was filled in from it. Left out, it
+/// is the revision in the store's published snapshot, which is what the caller last saw. A
+/// record saved again since then is left as it is and the command fails, with
+/// `accountChanged`, `categoryChanged` or `entryChanged`.
 public enum LedgerCommand: Sendable {
     case createAccount(AccountDraft)
-    case updateAccount(UUID, AccountDraft)
+    /// Replaces an account's name, currency, icon and color with a draft. A draft that changes
+    /// only the icon repeats the name and currency its editor loaded, and would otherwise put
+    /// those back over a newer rename or change of currency.
+    case updateAccount(UUID, AccountDraft, revision: Int? = nil)
     case setDefaultAccount(UUID)
     case setAccountArchived(UUID, Bool)
     case createCategory(CategoryDraft)
-    case updateCategory(UUID, CategoryDraft)
+    /// Replaces a category's name, icon and color with a draft, like `updateAccount`.
+    case updateCategory(UUID, CategoryDraft, revision: Int? = nil)
     case setCategoryArchived(UUID, Bool)
     case recordEntry(EntryDraft)
-    /// Replaces an entry with a draft. `revision` is the revision the entry had when the draft
-    /// was started from it, as an editor holds it. Left out, it is the revision in the store's
-    /// published snapshot, which is what the caller last saw. An entry saved since then is
-    /// left as it is and the command fails with `entryChanged`: a draft that changes only
-    /// the note would otherwise put the earlier amount back with it.
+    /// Replaces an entry with a draft. A draft that changes only the note repeats the amount
+    /// its editor loaded, and would otherwise put that back with it.
     case updateEntry(UUID, EntryDraft, revision: Int? = nil)
-    case deleteEntry(UUID)
+    /// Removes an entry and its postings. The deletion is of the entry as it was shown: one
+    /// that was 5 USD on screen and has since become 750 USD is not removed unseen.
+    case deleteEntry(UUID, revision: Int? = nil)
     /// Posts the difference between `target` and the account's balance on `day`.
     case setBalance(accountID: UUID, target: Amount, day: LedgerDay, note: String)
     case setRate(currency: String, day: LedgerDay, value: Amount)
@@ -112,6 +121,9 @@ public enum LedgerError: Error, Equatable, Sendable {
     case amountOutOfBounds
     case categoryRequired
     case categoryKindMismatch
+    /// An archived category, or one under an archived parent, takes no new entries. An entry
+    /// already filed under it stays there.
+    case categoryArchived
     case subcategoryNeedsTopLevelParent
     case sameAccountTransfer
     case counterAmountRequired
@@ -120,8 +132,13 @@ public enum LedgerError: Error, Equatable, Sendable {
     case currencyLocked
     /// Another writer changed the unit of a pending amount or quote.
     case currencyChanged
-    /// The entry was saved again after the draft that would replace it was started.
+    /// The entry was saved again after the draft that would replace it was started, or after
+    /// it was shown where the delete was sent from.
     case entryChanged
+    /// The account was saved again after the draft that would replace it was started.
+    case accountChanged
+    /// The category was saved again after the draft that would replace it was started.
+    case categoryChanged
     /// An archived account cannot be starred or take new postings. Its entries stay editable.
     case accountArchived
     case ledgerNotEmpty
@@ -149,6 +166,7 @@ extension LedgerError: LocalizedError {
         case .amountOutOfBounds: return "That amount has too many digits."
         case .categoryRequired: return "Choose a category."
         case .categoryKindMismatch: return "That category does not match the entry type."
+        case .categoryArchived: return "That category is archived. Choose another one, or restore it first."
         case .subcategoryNeedsTopLevelParent: return "A subcategory can only sit under a top-level category."
         case .sameAccountTransfer: return "Choose two different accounts."
         case .counterAmountRequired: return "Enter the amount the other account receives."
@@ -156,7 +174,9 @@ extension LedgerError: LocalizedError {
         case .rateNotPositive: return "Enter a rate greater than zero."
         case .currencyLocked: return "An account that has held entries keeps its currency."
         case .currencyChanged: return "A currency changed while you were editing. Check the currencies and enter the amount again."
-        case .entryChanged: return "This entry was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
+        case .entryChanged: return "This entry was changed somewhere else while it was open here, so nothing was saved or deleted. Check it as it is now and make your change again."
+        case .accountChanged: return "This account was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
+        case .categoryChanged: return "This category was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
         case .accountArchived: return "Restore the archived account first."
         case .ledgerNotEmpty: return "This needs an empty ledger. Delete the data first."
         case .nothingToAdjust: return "The balance already matches."

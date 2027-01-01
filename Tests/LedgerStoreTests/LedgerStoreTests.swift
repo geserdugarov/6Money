@@ -1120,7 +1120,268 @@ final class FirstFailure: @unchecked Sendable {
         }
     }
 
-    @Test(arguments: [0, 1, 2])
+    /// Two connections on one file. The first shows a 5 USD expense, the second makes it
+    /// 750 USD, and the first then deletes what it shows. The delete only checked that the
+    /// entry existed, and removed the 750 unseen.
+    @Test func staleDeleteLeavesANewerEntryInPlace() throws {
+        let ledger = try TemporaryLedger()
+        let first = try ledger.open()
+        let account = try addAccount(first, "Wallet", "USD")
+        let category = try addCategory(first, .expense, "Books")
+        let original = EntryDraft(
+            kind: .expense, day: day("2024-03-02"), accountID: account, amount: amount("5"), categoryID: category
+        )
+        let id = try #require(try first.apply(.recordEntry(original)))
+        // What a row or an editor holds from the moment it shows the entry.
+        let shown = try #require(first.snapshot.entry(id)).revision
+
+        let second = try ledger.open()
+        var raised = original
+        raised.amount = amount("750")
+        try second.apply(.updateEntry(id, raised, revision: shown))
+        let saved = try second.changeSequence()
+
+        // Named, or taken from what the store last published, the revision is the 5 USD one.
+        #expect(throws: LedgerError.entryChanged) { try first.apply(.deleteEntry(id)) }
+        #expect(throws: LedgerError.entryChanged) { try first.apply(.deleteEntry(id, revision: shown)) }
+        // A command about something else brings the store up to date. The row the delete
+        // comes from still shows the first revision, and is still refused.
+        _ = try addCategory(first, .expense, "Food")
+        #expect(throws: LedgerError.entryChanged) { try first.apply(.deleteEntry(id, revision: shown)) }
+        #expect(throws: LedgerError.entryChanged) { try first.apply(.deleteEntry(id, revision: shown + 9)) }
+        #expect(try second.changeSequence() == saved + 1)
+        #expect(try first.tombstones("entry").isEmpty)
+        let kept = try #require(try ledger.open().snapshot.entry(id))
+        #expect(kept.postings[0].amount.text == "-750")
+        #expect(kept.revision == shown + 1)
+
+        // The entry as it is now is deleted, with its marker.
+        try first.apply(.deleteEntry(id, revision: kept.revision))
+        #expect(first.snapshot.entry(id) == nil)
+        #expect(first.snapshot.balance(of: account).isZero)
+        #expect(try first.tombstones("entry") == [id.uuidString.lowercased()])
+        #expect(throws: LedgerError.unknownEntry) { try second.apply(.deleteEntry(id, revision: kept.revision)) }
+    }
+
+    /// An account editor opened on a USD account saves a new icon after another connection
+    /// made the account EUR. Its draft repeats every field, and it put USD back. A color-only
+    /// edit of a category undid a rename the same way.
+    @Test func staleAccountAndCategoryEditsKeepNewerFields() throws {
+        let ledger = try TemporaryLedger()
+        let editor = try ledger.open()
+        let account = try addAccount(editor, "Wallet", "USD")
+        let category = try addCategory(editor, .expense, "Books")
+        // What the two editors hold from the moment they open.
+        let openedAccount = try #require(editor.snapshot.account(account)).revision
+        let openedCategory = try #require(editor.snapshot.category(category)).revision
+
+        let other = try ledger.open()
+        try other.apply(.updateAccount(
+            account, AccountDraft(name: "Wallet", currency: "EUR", icon: "banknote", color: "green")
+        ))
+        try other.apply(.updateCategory(
+            category, CategoryDraft(kind: .expense, name: "Reading", icon: "book", color: "blue")
+        ))
+        let saved = try other.changeSequence()
+
+        let newIcon = AccountDraft(name: "Wallet", currency: "USD", icon: "star", color: "green")
+        let newColor = CategoryDraft(kind: .expense, name: "Books", icon: "book", color: "red")
+        #expect(throws: LedgerError.accountChanged) { try editor.apply(.updateAccount(account, newIcon)) }
+        #expect(throws: LedgerError.accountChanged) {
+            try editor.apply(.updateAccount(account, newIcon, revision: openedAccount))
+        }
+        #expect(throws: LedgerError.categoryChanged) { try editor.apply(.updateCategory(category, newColor)) }
+        #expect(throws: LedgerError.categoryChanged) {
+            try editor.apply(.updateCategory(category, newColor, revision: openedCategory))
+        }
+        // A command about something else brings the store up to date. The editors are still
+        // open on the first revisions, and their drafts are still refused.
+        _ = try addCategory(editor, .income, "Pay")
+        #expect(throws: LedgerError.accountChanged) {
+            try editor.apply(.updateAccount(account, newIcon, revision: openedAccount))
+        }
+        #expect(throws: LedgerError.categoryChanged) {
+            try editor.apply(.updateCategory(category, newColor, revision: openedCategory))
+        }
+        #expect(throws: LedgerError.accountChanged) { try editor.apply(.updateAccount(account, newIcon, revision: 99)) }
+        #expect(try other.changeSequence() == saved + 1)
+        let kept = try ledger.open().snapshot
+        #expect(kept.account(account)?.currency == "EUR")
+        #expect(kept.account(account)?.icon == "banknote")
+        #expect(kept.category(category)?.name == "Reading")
+        #expect(kept.category(category)?.color == "blue")
+
+        // Started again from the records as they are, the same two changes go on top.
+        let currentAccount = try #require(kept.account(account))
+        let currentCategory = try #require(kept.category(category))
+        try editor.apply(.updateAccount(
+            account,
+            AccountDraft(name: currentAccount.name, currency: currentAccount.currency, icon: "star", color: currentAccount.color),
+            revision: currentAccount.revision
+        ))
+        try editor.apply(.updateCategory(
+            category,
+            CategoryDraft(kind: .expense, name: currentCategory.name, icon: currentCategory.icon, color: "red"),
+            revision: currentCategory.revision
+        ))
+        let merged = try ledger.open().snapshot
+        #expect(merged.account(account)?.currency == "EUR")
+        #expect(merged.account(account)?.icon == "star")
+        #expect(merged.category(category)?.name == "Reading")
+        #expect(merged.category(category)?.color == "red")
+    }
+
+    /// Another writer archives a subcategory while a new expense form still holds it. The
+    /// ledger checked the category's kind and not its archive state, and filed the expense
+    /// under a category that no picker shows.
+    @Test func archivedCategoryTakesNoNewEntries() throws {
+        let ledger = try TemporaryLedger()
+        let form = try ledger.open()
+        let account = try addAccount(form, "Wallet", "USD")
+        let books = try addCategory(form, .expense, "Books")
+        let print = try addCategory(form, .expense, "Print", parent: books)
+        let pocket = try addCategory(form, .expense, "Pocket", parent: books)
+        let travel = try addCategory(form, .expense, "Travel")
+        func expense(_ category: UUID, _ text: String = "5") -> EntryDraft {
+            EntryDraft(
+                kind: .expense, day: day("2024-03-02"), accountID: account, amount: amount(text), categoryID: category
+            )
+        }
+        let filed = try #require(try form.apply(.recordEntry(expense(print))))
+        let elsewhere = try #require(try form.apply(.recordEntry(expense(travel))))
+
+        let other = try ledger.open()
+        try other.apply(.setCategoryArchived(print, true))
+        let before = try other.changeSequence()
+        #expect(throws: LedgerError.categoryArchived) { try form.apply(.recordEntry(expense(print))) }
+        #expect(throws: LedgerError.categoryArchived) { try form.apply(.updateEntry(elsewhere, expense(print))) }
+        #expect(try other.changeSequence() == before)
+        #expect(try ledger.open().snapshot.entries.count == 2)
+
+        // The entry already filed there stays through an edit. Once it has left, it cannot
+        // come back.
+        try form.apply(.updateEntry(filed, expense(print, "6")))
+        #expect(form.snapshot.entry(filed)?.categoryID == print)
+        #expect(form.snapshot.entry(filed)?.postings[0].amount.text == "-6")
+        try form.apply(.updateEntry(filed, expense(pocket, "6")))
+        #expect(throws: LedgerError.categoryArchived) { try form.apply(.updateEntry(filed, expense(print, "6"))) }
+
+        // An archived parent closes its subcategories with it. What is filed there stays.
+        try other.apply(.setCategoryArchived(books, true))
+        #expect(throws: LedgerError.categoryArchived) { try form.apply(.recordEntry(expense(books))) }
+        #expect(throws: LedgerError.categoryArchived) { try form.apply(.recordEntry(expense(pocket))) }
+        #expect(throws: LedgerError.categoryArchived) { try form.apply(.updateEntry(filed, expense(books, "6"))) }
+        try form.apply(.updateEntry(filed, expense(pocket, "7")))
+        #expect(form.snapshot.entry(filed)?.categoryID == pocket)
+
+        // Restored, each takes entries again.
+        try other.apply(.setCategoryArchived(books, false))
+        try form.apply(.recordEntry(expense(pocket)))
+        #expect(throws: LedgerError.categoryArchived) { try form.apply(.recordEntry(expense(print))) }
+        try other.apply(.setCategoryArchived(print, false))
+        try form.apply(.recordEntry(expense(print)))
+        #expect(form.snapshot.entries.count == 4)
+    }
+
+    /// The store took any text as a new ledger's currency. With `usd`, a USD account needed
+    /// a rate against `usd`, also after the file was reopened.
+    @Test func newLedgerNeedsAValidDefaultCurrency() throws {
+        for code in ["usd", "US", "", "DOLLARS", "U$D"] {
+            #expect(throws: LedgerError.invalidCurrency(code)) {
+                try LedgerStore(path: ":memory:", defaultCurrency: code)
+            }
+        }
+        let ledger = try TemporaryLedger()
+        #expect(throws: LedgerError.invalidCurrency("usd")) { try LedgerStore(path: ledger.path, defaultCurrency: "usd") }
+        // Nothing of the refused ledger is in the file, so a later open creates it.
+        #expect(try SQLiteDatabase(path: ledger.path).scalarInt("SELECT COUNT(*) FROM sqlite_master") == 0)
+        let store = try LedgerStore(path: ledger.path, defaultCurrency: "EUR")
+        #expect(store.snapshot.reportingCurrency == "EUR")
+        let account = try addAccount(store, "Pocket", "EUR")
+        try store.apply(.setBalance(accountID: account, target: amount("5"), day: day("2024-03-02"), note: ""))
+        #expect(store.snapshot.holdings(on: day("2024-03-02")).missingRates.isEmpty)
+        // An existing ledger keeps its currency, whatever a later open names.
+        #expect(try LedgerStore(path: ledger.path, defaultCurrency: "usd").snapshot.reportingCurrency == "EUR")
+    }
+
+    /// The import checks the day of every dated row against its cutoff. The receipt keeps
+    /// those days, also for a row that was skipped, and an edit of the entry leaves them.
+    @Test func importStoresTheDayOfEachDatedRow() throws {
+        let ledger = try TemporaryLedger()
+        let store = try ledger.open()
+        let receiptID = UUID()
+        let tin = Account(id: UUID(), name: "Tin", currency: "USD", icon: "bag", color: "red", position: 0)
+        let books = LedgerCore.Category(id: UUID(), kind: .expense, name: "Books", icon: "book", color: "blue", position: 0)
+        let expense = Entry(
+            id: UUID(), day: day("2024-03-01"), sequence: 0, kind: .expense,
+            postings: [Posting(accountID: tin.id, amount: amount("-4"))], categoryID: books.id,
+            reportingAmount: amount("-4"), receiptID: receiptID, sourceOrdinal: 1
+        )
+        func row(_ ordinal: Int, _ iso: String?, entry: UUID? = nil) -> ReceiptRow {
+            ReceiptRow(
+                id: UUID(), ordinal: ordinal, day: iso.map(day), fingerprint: nil,
+                outcome: entry == nil ? .skippedWithError : .applied, entryID: entry, source: [],
+                error: entry == nil ? "Unreadable amount" : nil
+            )
+        }
+        let batch = ImportBatch(
+            receiptID: receiptID, fileDigest: "00", cutoffDay: day("2024-03-02"), reportingCurrency: "USD",
+            accounts: [tin], categories: [books], entries: [expense],
+            openings: [ImportedOpening(id: UUID(), accountID: tin.id, amount: amount("10"))],
+            reportingOpening: nil, rates: [],
+            rows: [row(0, "2024-03-02"), row(1, "2024-03-01", entry: expense.id), row(2, nil)], closings: []
+        )
+        try store.apply(.importBatch(batch))
+        let database = try SQLiteDatabase(path: ledger.path)
+        func storedDays() throws -> [String?] {
+            try database.query("SELECT day FROM receipt_row ORDER BY ordinal") { $0.text(0) }
+        }
+        #expect(try storedDays() == ["2024-03-02", "2024-03-01", nil])
+
+        // The row's day is the day of its source. Moving the entry does not move it.
+        try store.apply(.updateEntry(expense.id, EntryDraft(
+            kind: .expense, day: day("2024-02-20"), accountID: tin.id, amount: amount("4"), categoryID: books.id
+        )))
+        #expect(store.snapshot.entry(expense.id)?.day == day("2024-02-20"))
+        #expect(try storedDays() == ["2024-03-02", "2024-03-01", nil])
+    }
+
+    /// A version 3 file kept a receipt row's day only inside its source fields.
+    @Test func migratesReceiptRowDaysFromTheirSource() throws {
+        let ledger = try TemporaryLedger()
+        let receipt = UUID().sqlText
+        do {
+            let database = try SQLiteDatabase(path: ledger.path)
+            try Schema.migrate(database, defaultCurrency: "USD", upTo: 3)
+            try database.execute(
+                """
+                UPDATE meta SET value = '1' WHERE key = 'change_seq';
+                INSERT INTO receipt (id, file_digest, cutoff_day, reporting_currency, change_seq)
+                    VALUES ('\(receipt)', 'aa', '2024-03-03', 'USD', 1);
+                INSERT INTO receipt_row (receipt_id, ordinal, id, outcome, entry_id, source, revision, change_seq) VALUES
+                    ('\(receipt)', 0, 'r0', 'skipped_error', NULL,
+                        '["03.03.2024","Expense","Tin","Props","abc","USD","1","USD","","a, b"]', 1, 1),
+                    ('\(receipt)', 1, 'r1', 'deleted', 'gone',
+                        '["02.03.2024","Expense","Tin","Props","3","USD","3","USD","",""]', 2, 1),
+                    ('\(receipt)', 2, 'r2', 'skipped_error', NULL, '["31.02.2024","Expense"]', 1, 1),
+                    ('\(receipt)', 3, 'r3', 'skipped_error', NULL, '[]', 1, 1),
+                    ('\(receipt)', 4, 'r4', 'skipped_error', NULL, 'not a list', 1, 1);
+                """
+            )
+        }
+
+        let store = try ledger.open()
+        let database = try SQLiteDatabase(path: ledger.path)
+        #expect(try database.scalarInt("PRAGMA user_version") == Schema.version)
+        let days = try database.query("SELECT day FROM receipt_row ORDER BY ordinal") { $0.text(0) }
+        #expect(days == ["2024-03-03", "2024-03-02", nil, nil, nil])
+        // The days add what the sources already said, so no row counts as changed.
+        #expect(try store.receiptRows(changedAfter: 0).map(\.revision) == [1, 2, 1, 1, 1])
+        #expect(try store.receiptRows(changedAfter: 1).isEmpty)
+        #expect(try store.changeSequence() == 1)
+    }
+
+    @Test(arguments: [0, 1, 2, 3])
     func concurrentOpensMigrateEachVersionOnce(from version: Int) async throws {
         let ledger = try TemporaryLedger()
         let path = ledger.path

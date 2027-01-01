@@ -474,6 +474,67 @@ private let gap = "\u{00A0}"
         #expect(AccountChoice.active(in: sample.snapshot).map(\.title) == ["Envelope", "Pocket"])
     }
 
+    /// Two accounts can be created or renamed into one name and one currency. Both then read
+    /// `Cash (USD)` in the menus, and nothing showed which of them an entry would go to.
+    @Test func accountsOfOneNameAndCurrencyAreNumberedInMenus() {
+        func account(_ name: String, _ currency: String, _ position: Int, archived: Bool = false) -> Account {
+            Account(
+                id: UUID(), name: name, currency: currency, icon: "bag", color: "green", position: position,
+                isArchived: archived
+            )
+        }
+        let accounts = [
+            account("Cash", "USD", 0), account("Card", "USD", 1), account("Cash", "EUR", 2),
+            account("Cash", "USD", 3), account("Cash", "USD", 4, archived: true), account(" Cash ", "USD", 5),
+            account("Jar", "JPY", 6), account("Jar", "JPY", 7),
+        ]
+        let snapshot = LedgerSnapshot(ledgerID: UUID(), reportingCurrency: "USD", accounts: accounts)
+        let choices = AccountChoice.active(in: snapshot)
+        // Numbered in the order of the account list, among the active accounts that read the
+        // same. The euro account has a title of its own already.
+        #expect(choices.map(\.title) == [
+            "Cash (USD) #1", "Card", "Cash (EUR)", "Cash (USD) #2", " Cash  (USD) #3", "Jar (JPY) #1", "Jar (JPY) #2",
+        ])
+        #expect(Set(choices.map(\.title)).count == choices.count)
+        #expect(choices.map(\.id) == accounts.filter { !$0.isArchived }.map(\.id))
+        // The stored names are as they were.
+        #expect(snapshot.accounts.map(\.name) == ["Cash", "Card", "Cash", "Cash", "Cash", " Cash ", "Jar", "Jar"])
+
+        // Where a screen shows the choice that was made, it reads as the menu item did.
+        #expect(AccountChoice.title(of: accounts[3].id, in: snapshot) == "Cash (USD) #2")
+        #expect(HeaderModel(snapshot: snapshot, scope: .account(accounts[3].id)).title == "Cash (USD) #2")
+        #expect(HeaderModel(snapshot: snapshot, scope: .account(accounts[1].id)).title == "Card")
+        // An archived account is in no menu and keeps its name.
+        #expect(AccountChoice.title(of: accounts[4].id, in: snapshot) == "Cash")
+        #expect(HeaderModel(snapshot: snapshot, scope: .account(accounts[4].id)).title == "Cash")
+        #expect(AccountChoice.title(of: UUID(), in: snapshot) == nil)
+    }
+
+    /// An account can be named like a title the menus make for two others. The three then
+    /// read the same again, unless the titles are checked once more as a whole.
+    @Test func accountNamedLikeAMenuTitleIsStillToldApart() {
+        func account(_ name: String, _ currency: String, _ position: Int) -> Account {
+            Account(id: UUID(), name: name, currency: currency, icon: "bag", color: "green", position: position)
+        }
+        let accounts = [
+            account("Cash", "USD", 0), account("Cash", "USD", 1), account("Cash (USD) #1", "USD", 2),
+            account("Card", "USD", 3), account("Card", "EUR", 4), account("Card (EUR)", "USD", 5),
+            account("Jar", "JPY", 6),
+        ]
+        let titles = AccountChoice.choices(accounts).map(\.title)
+        #expect(titles == [
+            "Cash (USD) #1 #1", "Cash (USD) #2", "Cash (USD) #1 #2",
+            "Card (USD)", "Card (EUR) #1", "Card (EUR) #2", "Jar",
+        ])
+        #expect(Set(titles).count == titles.count)
+    }
+
+    @Test func transactionRowCarriesTheRevisionItShows() throws {
+        var entry = try #require(sample.snapshot.entries.first { $0.kind == .expense })
+        entry.revision = 4
+        #expect(TransactionsScreen.row(entry, snapshot: sample.snapshot, scope: .all).revision == 4)
+    }
+
     /// Totals too large for a `Double` used to divide infinity by infinity and stop the app.
     @Test func overviewSharesSurviveHugeTotals() {
         let account = sample.envelope
@@ -603,5 +664,47 @@ private let gap = "\u{00A0}"
         let picked = PeriodOption.all(current: .day(day("2026-11-20")), today: today, settings: settings)
         #expect(picked.filter(\.isSelected).map(\.kind) == [.selectDay])
         #expect(picked[2].subtitle == "20 November")
+    }
+
+    /// After stepping back from this year to the last, the sheet marked `Year 2026` while
+    /// the reports covered 2025. A tile was marked by its kind, and named today's period.
+    @Test func periodSheetMarksTheDaysTheReportsCover() {
+        let settings = PeriodSettings()
+        let today = day("2026-11-25")
+        func options(_ current: Period) -> [PeriodOption] {
+            PeriodOption.all(current: current, today: today, settings: settings)
+        }
+        func marked(_ current: Period) -> [PeriodOption.Kind] {
+            options(current).filter(\.isSelected).map(\.kind)
+        }
+
+        // Today's week, month and year are the ones the tiles name and select.
+        #expect(marked(.week(start: day("2026-11-23"))) == [.week])
+        #expect(marked(.month(year: 2026, month: 11)) == [.month])
+        #expect(marked(.year(2026)) == [.year])
+        #expect(marked(.day(today)) == [.today])
+        #expect(marked(.allTime) == [.allTime])
+
+        // Another one is named by no tile of its kind. The range tile shows its days.
+        let stepped: [(Period, String)] = [
+            (Period.year(2026).previous(settings), "1 Jan – 31 Dec 2025"),
+            (Period.year(2026).next(settings), "1 Jan – 31 Dec 2027"),
+            (Period.month(year: 2026, month: 11).previous(settings), "1 – 31 Oct 2026"),
+            (Period.week(start: day("2026-11-23")).previous(settings), "16 – 22 Nov 2026"),
+            (Period.week(start: day("2026-11-23")).next(settings), "30 Nov – 6 Dec 2026"),
+            (.range(start: day("2026-11-01"), end: day("2026-11-10")), "1 – 10 Nov 2026"),
+        ]
+        for (period, days) in stepped {
+            let choices = options(period)
+            #expect(choices.filter(\.isSelected).map(\.kind) == [.range], "\(period)")
+            #expect(choices[0].subtitle == days)
+            // The other tiles still name today's periods, and a tap goes back to them.
+            #expect(choices[5].subtitle == "Year 2026")
+            #expect(choices[5].period == .year(2026))
+            #expect(choices[6].subtitle == "November 2026")
+            #expect(choices[3].period == .week(start: day("2026-11-23")))
+        }
+        // Stepping back again ends on today's period, and its tile is marked again.
+        #expect(marked(Period.year(2026).previous(settings).next(settings)) == [.year])
     }
 }

@@ -842,6 +842,69 @@ private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
         #expect(EntryForm(kind: .transfer, snapshot: snapshot, today: sample.today).subcategoryChoices(in: snapshot).isEmpty)
     }
 
+    /// Another writer archives the subcategory a new expense form holds. Its chip went, the
+    /// form kept the ID, and Save filed the expense under the hidden subcategory.
+    @Test func subcategoryArchivedUnderAnOpenFormIsShownAndRefused() throws {
+        let tin = Account(id: UUID(), name: "Tin", currency: "USD", icon: "bag", color: "green", position: 0, isDefault: true)
+        let booksID = UUID(), printID = UUID(), pocketID = UUID()
+        func ledger(archived: Set<UUID> = [], entries: [Entry] = []) -> LedgerSnapshot {
+            func category(_ id: UUID, _ name: String, _ position: Int, parent: UUID? = nil) -> LedgerCore.Category {
+                LedgerCore.Category(
+                    id: id, kind: .expense, parentID: parent, name: name, icon: "book", color: "sky",
+                    position: position, isArchived: archived.contains(id)
+                )
+            }
+            return LedgerSnapshot(
+                ledgerID: UUID(), reportingCurrency: "USD", accounts: [tin],
+                categories: [
+                    category(booksID, "Books", 0), category(printID, "Print", 1, parent: booksID),
+                    category(pocketID, "Pocket", 2, parent: booksID),
+                ],
+                entries: entries
+            )
+        }
+        let refusal = "That category is archived. Choose another one, or restore it first."
+        let before = ledger()
+        var form = EntryForm(kind: .expense, snapshot: before, today: sample.today, categoryID: booksID)
+        form.categoryID = pocketID
+        form.press(.digit(5), in: before)
+        #expect(try form.draft(in: before).categoryID == pocketID)
+
+        // The chip stays while the form holds it, marked as archived, and Save is refused.
+        let after = ledger(archived: [pocketID])
+        #expect(form.subcategoryChoices(in: after).map(\.name) == ["Print", "Pocket"])
+        #expect(form.subcategoryChoices(in: after).map(\.isArchived) == [false, true])
+        #expect(throws: LedgerError.categoryArchived) { try form.draft(in: after) }
+        #expect(form.problem(in: after) == refusal)
+        // Deselected, it is no longer offered, and the expense goes to the parent.
+        form.categoryID = booksID
+        #expect(form.subcategoryChoices(in: after).map(\.name) == ["Print"])
+        #expect(try form.draft(in: after).categoryID == booksID)
+
+        // An archived parent closes its subcategories too. None is offered, and the parent
+        // the form holds is refused.
+        let closed = ledger(archived: [booksID])
+        #expect(form.subcategoryChoices(in: closed).isEmpty)
+        #expect(form.problem(in: closed) == refusal)
+        form.categoryID = printID
+        #expect(form.subcategoryChoices(in: closed).map(\.name) == ["Print"])
+        #expect(form.problem(in: closed) == refusal)
+
+        // An entry already filed under that parent keeps its place, and is offered only that.
+        let filed = Entry(
+            id: UUID(), day: day("2024-03-02"), sequence: 0, kind: .expense,
+            postings: [Posting(accountID: tin.id, amount: amount("-3"))], categoryID: printID,
+            reportingAmount: amount("-3")
+        )
+        let kept = ledger(archived: [booksID], entries: [filed])
+        var editor = EntryForm(editing: filed, in: kept)
+        #expect(editor.subcategoryChoices(in: kept).map(\.name) == ["Print"])
+        editor.note = "second hand"
+        #expect(try editor.draft(in: kept).categoryID == printID)
+        editor.categoryID = pocketID
+        #expect(editor.problem(in: kept) == refusal)
+    }
+
     @Test func newTransferAvoidsPickingTheSameAccountTwice() {
         let form = EntryForm(
             kind: .transfer, snapshot: sample.snapshot, today: sample.today,
@@ -1009,9 +1072,58 @@ private struct Wallets {
         form.setDay(day("2024-02-28"), in: snapshot)
         #expect(form.target == amount("100.5"))
 
+        // Typed back to the prefill, as the field reports it: one text after another.
         var same = BalanceForm(accountID: accountID, day: day("2024-03-04"), snapshot: snapshot)
+        same.text = "90,"
         same.text = "90,5"
         same.setDay(day("2024-03-01"), in: snapshot)
         #expect(same.target == amount("90.5"))
+    }
+
+    /// The sheet opens at 100,5. Another writer records an expense of 20, and Save is tapped
+    /// with the field as it opened. The 100,5 went out as a target and came back as an
+    /// adjustment of +20 that undid the expense.
+    @Test func untouchedFieldIsNoTargetAndFollowsTheLedger() throws {
+        let (snapshot, accountID) = ledger()
+        let food = try #require(snapshot.categories.first)
+        let spent = LedgerSnapshot(
+            ledgerID: snapshot.ledgerID, reportingCurrency: "USD", accounts: snapshot.accounts,
+            categories: snapshot.categories,
+            entries: [Entry(
+                id: UUID(), day: day("2024-03-02"), sequence: 0, kind: .expense,
+                postings: [Posting(accountID: accountID, amount: amount("-20"))], categoryID: food.id,
+                reportingAmount: amount("-20")
+            )] + snapshot.entries,
+            changeSequence: snapshot.changeSequence + 1
+        )
+
+        var form = BalanceForm(accountID: accountID, day: day("2024-03-02"), snapshot: snapshot)
+        #expect(!form.isEdited)
+        #expect(form.text == "100,5")
+        // Nothing was typed, so the field takes the balance the ledger holds now.
+        form.follow(spent)
+        #expect(!form.isEdited)
+        #expect(form.text == "80,5")
+        #expect(form.target == spent.balance(of: accountID, through: form.day))
+
+        // The text field writes the text it was given back when it takes the focus. That is
+        // no edit.
+        var focused = BalanceForm(accountID: accountID, day: day("2024-03-02"), snapshot: snapshot)
+        focused.text = "100,5"
+        #expect(!focused.isEdited)
+        focused.follow(spent)
+        #expect(focused.text == "80,5")
+
+        // A typed balance is a statement about the real account. It stays, also when it is
+        // typed back to what the field opened with.
+        var typed = BalanceForm(accountID: accountID, day: day("2024-03-02"), snapshot: snapshot)
+        typed.text = "100,"
+        typed.text = "100,5"
+        #expect(typed.isEdited)
+        typed.follow(spent)
+        #expect(typed.text == "100,5")
+        #expect(typed.target == amount("100.5"))
+        typed.setDay(day("2024-03-04"), in: spent)
+        #expect(typed.text == "100,5")
     }
 }

@@ -203,7 +203,10 @@ struct EntryPicker: View {
                     HStack(spacing: 14) {
                         IconTile(icon: account.icon, color: account.color, size: 48, isAccount: true)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(account.name).foregroundStyle(Theme.ink)
+                            // Named as the account menus name it, so two that read the
+                            // same are told apart here too.
+                            Text(AccountChoice.title(of: account.id, in: model.snapshot) ?? account.name)
+                                .foregroundStyle(Theme.ink)
                             Text(AmountFormat.string(balances[account.id] ?? .zero, currency: account.currency))
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
@@ -229,7 +232,7 @@ struct EntryFormView: View {
     var done: () -> Void
 
     @State private var confirmsDelete = false
-    @FocusState private var noteFocused: Bool
+    @State private var noteFocused = false
 
     var body: some View {
         let snapshot = model.snapshot
@@ -266,18 +269,15 @@ struct EntryFormView: View {
             subcategories(snapshot)
 
             VStack(spacing: 0) {
-                TextField("Note", text: $form.note, axis: .vertical)
-                    .lineLimit(1...2)
-                    .focused($noteFocused)
-                    .submitLabel(.done)
-                    .accessibilityIdentifier("entry-note")
-                    .onChange(of: form.note) { old, new in
-                        // Return ends the note. A line break the note already holds, as an
-                        // imported one can, is part of it and stays.
-                        let edit = NoteInput.edit(from: old, to: new)
-                        if noteFocused, edit.isSubmitted {
-                            form.note = edit.text
-                            noteFocused = false
+                // Return ends the note. A line break the note already holds, as an imported
+                // or a pasted one can, is part of it and stays.
+                NoteField(text: $form.note, isEditing: $noteFocused)
+                    .overlay(alignment: .topLeading) {
+                        if form.note.isEmpty {
+                            Text("Note")
+                                .foregroundStyle(Color(uiColor: .placeholderText))
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
                     }
                     .padding(.vertical, 10)
@@ -320,14 +320,7 @@ struct EntryFormView: View {
             }
         }
         .confirmationDialog("Delete this entry?", isPresented: $confirmsDelete, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) {
-                guard let id = form.entryID else { return }
-                // When another writer deleted the entry first, the model says so and shows
-                // the ledger without it. Either way nothing is left to edit here.
-                if model.perform(.deleteEntry(id)) || model.snapshot.entry(id) == nil {
-                    done()
-                }
-            }
+            Button("Delete", role: .destructive, action: delete)
         }
     }
 
@@ -350,6 +343,9 @@ struct EntryFormView: View {
 
     private func accountCard(_ snapshot: LedgerSnapshot) -> some View {
         let account = form.accountID.flatMap(snapshot.account)
+        // The card names the account as the menu did, so the choice can be checked after it
+        // is made, also between two accounts of one name and currency.
+        let name = form.accountID.flatMap { AccountChoice.title(of: $0, in: snapshot) }
         return Menu {
             ForEach(AccountChoice.active(in: snapshot)) { item in
                 Button {
@@ -362,12 +358,12 @@ struct EntryFormView: View {
         } label: {
             card(
                 caption: form.kind == .income ? "To account" : "From account",
-                name: account?.name ?? "Choose", icon: account?.icon ?? "creditcard",
-                color: account?.color ?? "gray"
+                name: name ?? "Choose", icon: account?.icon ?? "creditcard",
+                color: account?.color ?? "gray", keepsEnd: name != account?.name
             )
         }
         .disabled(form.kind == .adjustment)
-        .accessibilityLabel("Account, \(account?.name ?? "none")")
+        .accessibilityLabel("Account, \(name ?? "none")")
     }
 
     @ViewBuilder
@@ -384,24 +380,31 @@ struct EntryFormView: View {
             .accessibilityLabel("Category, \(root?.name ?? "none")")
         case .transfer:
             let account = form.counterAccountID.flatMap(snapshot.account)
+            let name = form.counterAccountID.flatMap { AccountChoice.title(of: $0, in: snapshot) }
             Button(action: changeTarget) {
                 card(
-                    caption: "To account", name: account?.name ?? "Choose",
-                    icon: account?.icon ?? "creditcard", color: account?.color ?? "gray"
+                    caption: "To account", name: name ?? "Choose",
+                    icon: account?.icon ?? "creditcard", color: account?.color ?? "gray",
+                    keepsEnd: name != account?.name
                 )
             }
-            .accessibilityLabel("Receiving account, \(account?.name ?? "none")")
+            .accessibilityLabel("Receiving account, \(name ?? "none")")
         case .adjustment:
             card(caption: "Type", name: "Adjustment", icon: "arrow.triangle.2.circlepath", color: "gray")
         }
     }
 
-    private func card(caption: String, name: String, icon: String, color: String) -> some View {
+    /// `keepsEnd` is for a name whose end tells it apart from another one, as the currency
+    /// and the number added to an account's name do. Half the sheet's width cut exactly that
+    /// end off, so such a name shrinks a little and then gives way in the middle.
+    private func card(caption: String, name: String, icon: String, color: String, keepsEnd: Bool = false) -> some View {
         HStack(spacing: 10) {
             Image(systemName: Theme.symbol(icon)).font(.title3)
             VStack(alignment: .leading, spacing: 1) {
                 Text(caption).font(.caption).opacity(0.85)
                 Text(name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    .minimumScaleFactor(keepsEnd ? 0.8 : 1)
+                    .truncationMode(keepsEnd ? .middle : .tail)
             }
             Spacer(minLength: 0)
         }
@@ -530,18 +533,37 @@ struct EntryFormView: View {
             form.clearAmounts(in: model.snapshot)
             problem = LedgerError.currencyChanged.errorDescription
         } catch let error as LedgerError where error == .entryChanged || error == .unknownEntry {
-            // Another writer saved or deleted the entry while it was open here, and the model
-            // shows the ledger as it is by now. A changed entry is loaded again, so the next
-            // Save starts from what it holds. A deleted one leaves nothing to edit.
-            if error == .entryChanged, let current = form.entryID.flatMap(model.snapshot.entry) {
-                form = EntryForm(editing: current, in: model.snapshot)
-                problem = AppModel.describe(error)
-            } else {
-                model.errorMessage = AppModel.describe(LedgerError.unknownEntry)
-                done()
-            }
+            showEntryAsItIsNow(after: error)
         } catch {
             problem = form.problem(in: snapshot) ?? AppModel.describe(error)
+        }
+    }
+
+    /// Deletes the entry as the editor shows it. The command names the revision the form was
+    /// filled in from, so an entry that another writer changed since is kept and shown.
+    private func delete() {
+        guard let id = form.entryID else { return }
+        do {
+            try model.run(.deleteEntry(id, revision: form.entryRevision))
+            done()
+        } catch let error as LedgerError where error == .entryChanged || error == .unknownEntry {
+            showEntryAsItIsNow(after: error)
+        } catch {
+            model.errorMessage = AppModel.describe(error)
+        }
+    }
+
+    /// Another writer saved or deleted the entry while it was open here, and the model shows
+    /// the ledger as it is by now. A changed entry is loaded again, so the next Save or
+    /// Delete starts from what it holds. A deleted one leaves nothing to edit: the model
+    /// says so over the ledger without it.
+    private func showEntryAsItIsNow(after error: LedgerError) {
+        if error == .entryChanged, let current = form.entryID.flatMap(model.snapshot.entry) {
+            form = EntryForm(editing: current, in: model.snapshot)
+            problem = AppModel.describe(error)
+        } else {
+            model.errorMessage = AppModel.describe(LedgerError.unknownEntry)
+            done()
         }
     }
 }

@@ -165,9 +165,9 @@ public struct LedgerSnapshot: Sendable {
     /// A new movement needs an amount above zero within the input bounds. An edit that leaves
     /// the postings as they are stored keeps them as they are, so a zero that came with an
     /// import survives a change of day or note. An archived account takes no new posting: only
-    /// an entry already on it can stay there. A balance adjustment keeps the posting the
-    /// ledger worked out for it: an edit changes its day and note and nothing else, and no
-    /// other entry can be turned into one.
+    /// an entry already on it can stay there. An archived category takes no new entry in the
+    /// same way. A balance adjustment keeps the posting the ledger worked out for it: an edit
+    /// changes its day and note and nothing else, and no other entry can be turned into one.
     public func resolve(_ draft: EntryDraft, replacing existing: Entry? = nil) throws -> ResolvedEntry {
         guard let account = account(draft.accountID) else { throw LedgerError.unknownAccount }
         if let existing, (existing.kind == .adjustment) != (draft.kind == .adjustment) {
@@ -193,6 +193,7 @@ public struct LedgerSnapshot: Sendable {
             guard category.kind.rawValue == draft.kind.rawValue else {
                 throw LedgerError.categoryKindMismatch
             }
+            try checkTakesEntry(category, from: existing)
             return ResolvedEntry(
                 kind: draft.kind, day: draft.day, postings: [posting], categoryID: categoryID,
                 categoryAmount: unchanged ? existing?.categoryAmount : nil,
@@ -260,6 +261,15 @@ public struct LedgerSnapshot: Sendable {
         guard let existing, existing.postings.contains(where: { $0.accountID == account.id }) else {
             throw LedgerError.accountArchived
         }
+    }
+
+    /// An archived category keeps its history and takes nothing new, and neither does a
+    /// subcategory whose parent is archived: no picker offers either. An entry that is
+    /// already filed under the category stays there through an edit.
+    private func checkTakesEntry(_ category: Category, from existing: Entry?) throws {
+        let parentIsArchived = category.parentID.flatMap(self.category)?.isArchived ?? false
+        guard category.isArchived || parentIsArchived else { return }
+        guard existing?.categoryID == category.id else { throw LedgerError.categoryArchived }
     }
 
     private func reportingAmount(

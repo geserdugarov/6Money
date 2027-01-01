@@ -94,7 +94,9 @@ struct TransactionsView: View {
                         .listRowBackground(Color.clear)
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
-                                model.perform(.deleteEntry(row.id))
+                                // The row's own revision: an entry that another writer
+                                // changed since it was listed stays, and is shown.
+                                model.perform(.deleteEntry(row.id, revision: row.revision))
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }

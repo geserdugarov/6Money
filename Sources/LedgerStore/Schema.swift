@@ -1,7 +1,8 @@
 import Foundation
+import LedgerCore
 
 enum Schema {
-    static let version = 3
+    static let version = 4
 
     /// Brings a database file up to `target`, creating a new ledger in an empty file. Each
     /// version is one transaction, so a failed step leaves the file at the version before it.
@@ -23,6 +24,12 @@ enum Schema {
                 let next = lockedVersion + 1
                 switch next {
                 case 1:
+                    // Every later currency command checks its code. An unchecked one here
+                    // would make `usd` the currency a USD account needs a rate against, for
+                    // as long as the file lives.
+                    guard CurrencyCode.isValid(defaultCurrency) else {
+                        throw LedgerError.invalidCurrency(defaultCurrency)
+                    }
                     try database.execute(version1)
                     try database.run("INSERT INTO meta (key, value) VALUES ('ledger_id', ?)", [.text(UUID().sqlText)])
                     try database.run("INSERT INTO meta (key, value) VALUES ('reporting_currency', ?)", [.text(defaultCurrency)])
@@ -32,6 +39,9 @@ enum Schema {
                     try keepOneActiveReportingOpening(database)
                 case 3:
                     try database.execute(version3)
+                case 4:
+                    try database.execute(version4)
+                    try fillReceiptRowDays(database)
                 default:
                     break
                 }
@@ -58,6 +68,23 @@ enum Schema {
             )
         }
         try database.execute("CREATE UNIQUE INDEX reporting_opening_active ON reporting_opening(active) WHERE active = 1")
+    }
+
+    /// Gives the receipt rows of earlier imports the day the import now stores with a row.
+    /// Each row kept its decoded source fields, and the first of them is the 1Money date the
+    /// importer read the day from. A row without a readable date stays without a day.
+    private static func fillReceiptRowDays(_ database: SQLiteDatabase) throws {
+        let rows = try database.query("SELECT receipt_id, ordinal, source FROM receipt_row") { row in
+            (receipt: row.string(0), ordinal: row.int(1), source: row.string(2))
+        }
+        for row in rows {
+            let fields = (try? JSONDecoder().decode([String].self, from: Data(row.source.utf8))) ?? []
+            guard let day = fields.first.flatMap(LedgerDay.init(legacyCSV:)) else { continue }
+            try database.run(
+                "UPDATE receipt_row SET day = ? WHERE receipt_id = ? AND ordinal = ?",
+                [.text(day.iso), .text(row.receipt), .integer(row.ordinal)]
+            )
+        }
     }
 
     /// Amounts are canonical decimal text. Days are `YYYY-MM-DD`. IDs are lowercase UUID text.
@@ -266,6 +293,14 @@ enum Schema {
             0
         )
         WHERE key = 'reporting_currency';
+    """
+
+    /// Version 4 stores the day of each receipt row: the day in the record's date field when
+    /// it is readable, for applied and skipped rows alike. The import checks those days
+    /// against its cutoff, and the receipt keeps what it checked. The fill of earlier rows
+    /// leaves their revisions alone, since it adds what their source already said.
+    private static let version4 = """
+    ALTER TABLE receipt_row ADD COLUMN day TEXT;
     """
 }
 

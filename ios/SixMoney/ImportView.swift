@@ -197,7 +197,7 @@ struct ImportView: View {
             } header: {
                 Text("Exchange rates")
             } footer: {
-                Text("Used once, to value balances and entries in other currencies on the chosen day.")
+                Text("These rates value the file's balances and entries in other currencies on the chosen day. They are also saved as your exchange rates from that day on, and keep valuing those accounts and new entries until you change them in Settings.")
             }
         }
 

@@ -384,16 +384,21 @@ public struct EntryForm: Sendable, Equatable {
         activeField = .amount
     }
 
-    /// The subcategory chips under the chosen category: its active subcategories, in their
-    /// order. While a stored entry is open, an archived subcategory that entry is filed under
-    /// is among them, so the form shows where the entry is and can put it back there. A new
-    /// entry is offered no archived subcategory.
+    /// The subcategory chips under the chosen category: the subcategories a save would take,
+    /// in their order. Those are the active ones, while their parent is active too. While a
+    /// stored entry is open, an archived subcategory that entry is filed under is among
+    /// them, so the form shows where the entry is and can put it back there. A new entry is
+    /// offered no archived subcategory.
+    ///
+    /// The subcategory the form holds is always among them. Another writer can archive it
+    /// while the form is open, and a save is then refused. Its chip stays, marked as
+    /// archived, so the form shows what it holds until another one is chosen.
     public func subcategoryChoices(in snapshot: LedgerSnapshot) -> [LedgerCore.Category] {
         guard kind == .income || kind == .expense,
               let root = categoryID.flatMap(snapshot.rootCategory) else { return [] }
         let stored = entryID.flatMap(snapshot.entry)?.categoryID
         return snapshot.subcategories(of: root.id, includeArchived: true).filter {
-            !$0.isArchived || $0.id == stored
+            $0.id == stored || $0.id == categoryID || (!$0.isArchived && !root.isArchived)
         }
     }
 
@@ -555,9 +560,16 @@ public struct BalanceForm: Sendable, Equatable {
     public let accountID: UUID
     public private(set) var day: LedgerDay
     /// What the field holds. It starts at the ledger's balance through `day`.
+    ///
+    /// A text field also writes back the text it was given, when it takes the focus for
+    /// one. Only a different text is an edit.
     public var text: String {
         get { editedText ?? prefilled }
-        set { editedText = newValue }
+        set {
+            if newValue != text {
+                editedText = newValue
+            }
+        }
     }
     private var editedText: String?
     private var prefilled: String
@@ -572,12 +584,24 @@ public struct BalanceForm: Sendable, Equatable {
     /// so a field the user has not edited follows it, and saving it unchanged posts nothing.
     public mutating func setDay(_ day: LedgerDay, in snapshot: LedgerSnapshot) {
         self.day = day
+        follow(snapshot)
+    }
+
+    /// Takes in a snapshot that replaced the one the field was filled in from. A field the
+    /// user has not edited follows the balance, as it follows the day. A typed one stays.
+    public mutating func follow(_ snapshot: LedgerSnapshot) {
         if editedText == nil {
             prefilled = BalanceForm.fieldText(snapshot.balance(of: accountID, through: day))
         }
     }
 
-    /// The typed balance, or nil while the field does not hold a number.
+    /// True once the user has changed the field, also back to what it started with. Until
+    /// then the field repeats the ledger's own balance and says nothing about the real
+    /// account. Save posts no correction from it: the ledger may have moved on since, and
+    /// the difference would be an adjustment nobody asked for.
+    public var isEdited: Bool { editedText != nil }
+
+    /// The balance in the field, or nil while it does not hold a number.
     public var target: Amount? { Amount(typed: text) }
 
     private static func fieldText(_ amount: Amount) -> String {

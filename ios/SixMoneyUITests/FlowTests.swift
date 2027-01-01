@@ -246,6 +246,10 @@ final class FlowTests: XCTestCase {
         if !commit.isHittable {
             app.swipeUp()
         }
+        // The rates are not for this file alone, and the form says so before Import.
+        let ratesNote = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "These rates value the file")).firstMatch
+        assertExists(ratesNote, "The form says what the rates are used for")
+        XCTAssertTrue(ratesNote.label.contains("also saved as your exchange rates from that day on"), ratesNote.label)
         // The balance day starts at the latest day in the file, not at today.
         assertExists(app.staticTexts["Total on 2 March 2024, 17,50\(gap)$"], "The file's latest day is suggested")
         commit.tap()
@@ -451,7 +455,22 @@ final class FlowTests: XCTestCase {
         XCTAssertEqual(app.buttons["Period"].value as? String, "YEAR \(year)")
         app.buttons["Previous period"].tap()
         XCTAssertEqual(app.buttons["Period"].value as? String, "YEAR \(year - 1)")
+        // The Year tile names this year. The reports cover the last one, and the sheet marks
+        // the tile that shows those days.
+        app.buttons["Period"].tap()
+        let thisYear = button(app, startingWith: "Year, ")
+        assertExists(thisYear, "The sheet opens")
+        XCTAssertEqual(thisYear.label, "Year, Year \(year)")
+        XCTAssertFalse(thisYear.isSelected, "This year is not the period in effect")
+        let range = button(app, startingWith: "Select range, ")
+        XCTAssertEqual(range.label, "Select range, 1 Jan – 31 Dec \(year - 1)")
+        XCTAssertTrue(range.isSelected, "The tile with the days in effect is marked")
+        keepScreenshot(of: app, named: "period-sheet-stepped-year")
+        app.buttons["Close"].tap()
         app.buttons["Next period"].tap()
+        app.buttons["Period"].tap()
+        XCTAssertTrue(button(app, startingWith: "Year, ").isSelected, "Back on this year, its tile is marked")
+        app.buttons["Close"].tap()
 
         app.buttons["Period"].tap()
         app.buttons["All time"].tap()

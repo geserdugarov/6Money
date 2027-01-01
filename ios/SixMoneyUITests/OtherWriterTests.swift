@@ -1,6 +1,7 @@
 import LedgerCore
 import LedgerStore
 import OneMoneyCSV
+import UIKit
 import XCTest
 
 /// Flows where the ledger file is written from outside the app: a second connection changes
@@ -68,6 +69,336 @@ final class OtherWriterTests: XCTestCase {
     @MainActor
     private func noteField(_ app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: "entry-note").firstMatch
+    }
+
+    @MainActor
+    private func type(_ keys: String, on app: XCUIApplication) {
+        for key in keys {
+            app.buttons[key == "," ? "Decimal separator" : String(key)].tap()
+        }
+    }
+
+    /// A wallet in dollars and one expense category, written through the other connection.
+    private func walletAndFood(in other: LedgerStore) throws -> (wallet: UUID, food: UUID) {
+        let wallet = try XCTUnwrap(try other.apply(.createAccount(
+            AccountDraft(name: "Wallet", currency: "USD", icon: "banknote", color: "green")
+        )))
+        let food = try XCTUnwrap(try other.apply(.createCategory(
+            CategoryDraft(kind: .expense, name: "Food", icon: "cart", color: "sky")
+        )))
+        return (wallet, food)
+    }
+
+    /// A row and an editor both show a 5 USD expense when another connection makes it 750.
+    /// Delete, from either, checked only that the entry was still there and removed the 750
+    /// without showing it.
+    @MainActor
+    func testDeleteKeepsAnEntryThatAnotherWriterChanged() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, food) = try walletAndFood(in: other)
+        var draft = EntryDraft(kind: .expense, day: LedgerDay.today(), accountID: wallet, amount: Amount(5), categoryID: food)
+        let entry = try XCTUnwrap(try other.apply(.recordEntry(draft)))
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        let row = button(app, "BEGINSWITH", "Expense, Food, Wallet")
+        assertExists(row, "The expense is listed")
+        XCTAssertEqual(row.label, "Expense, Food, Wallet, \(minus)5\(gap)$")
+
+        // From the row, which still shows the 5.
+        draft.amount = Amount(750)
+        try other.apply(.updateEntry(entry, draft))
+        row.swipeLeft()
+        let swiped = app.buttons["Delete"]
+        if swiped.waitForExistence(timeout: 2) {
+            swiped.tap()
+        }
+        let alert = app.alerts["That did not work"]
+        assertExists(alert, "The app says that nothing was deleted")
+        XCTAssertTrue(text(alert, startingWith: "This entry was changed somewhere else").exists)
+        keepScreenshot(of: app, named: "row-delete-refused")
+        alert.buttons["OK"].tap()
+        assertExists(button(app, "BEGINSWITH", "Expense, Food, Wallet, \(minus)750"), "The row shows the entry as it is now")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.entry(entry)?.postings[0].amount, Amount(-750), "The changed entry is kept")
+
+        // From the editor, opened on the 750 and then passed by a 900.
+        button(app, "BEGINSWITH", "Expense, Food, Wallet").tap()
+        XCTAssertEqual(app.staticTexts["entry-amount"].label, "750\(gap)$")
+        draft.amount = Amount(900)
+        try other.apply(.updateEntry(entry, draft))
+        app.buttons["Delete entry"].tap()
+        app.buttons["Delete"].tap()
+        assertExists(
+            text(app, startingWith: "This entry was changed somewhere else"), "The editor says why nothing was deleted"
+        )
+        XCTAssertEqual(app.staticTexts["entry-amount"].label, "900\(gap)$", "The editor shows the entry as it is now")
+        keepScreenshot(of: app, named: "entry-delete-refused")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.entry(entry)?.postings[0].amount, Amount(-900), "The changed entry is kept")
+
+        // What the editor shows now can be deleted.
+        app.buttons["Delete entry"].tap()
+        app.buttons["Delete"].tap()
+        assertExists(app.staticTexts["No entries in this period."], "The entry is deleted")
+        try other.refresh()
+        XCTAssertNil(other.snapshot.entry(entry))
+    }
+
+    /// An account editor opens on a dollar account, and another connection makes it a euro
+    /// account. Saving a new color here sent every field the editor held and put the dollars
+    /// back. A category editor undid a rename the same way.
+    @MainActor
+    func testAccountAndCategoryEditorsKeepWhatAnotherWriterSaved() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, food) = try walletAndFood(in: other)
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts"])
+        button(app, "BEGINSWITH", "Wallet, ").tap()
+        app.buttons["account-action-Edit"].tap()
+        let currency = app.textFields["USD"]
+        assertExists(currency, "The account form opens")
+        XCTAssertEqual(currency.value as? String, "USD")
+        try other.apply(.updateAccount(
+            wallet, AccountDraft(name: "Wallet", currency: "EUR", icon: "banknote", color: "green")
+        ))
+        app.buttons["red"].tap()
+        app.buttons["Save"].tap()
+        assertExists(
+            text(app, startingWith: "This account was changed somewhere else"), "The editor says why nothing was saved"
+        )
+        XCTAssertEqual(currency.value as? String, "EUR", "The editor shows the account as it is now")
+        XCTAssertTrue(app.buttons["green"].isSelected, "Every field starts again from the account")
+        keepScreenshot(of: app, named: "account-changed-elsewhere")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.account(wallet)?.currency, "EUR", "The dollars were not put back")
+        XCTAssertEqual(other.snapshot.account(wallet)?.color, "green")
+        // The same change, made to the account as it is now, is saved beside the euros.
+        app.buttons["red"].tap()
+        app.buttons["Save"].tap()
+        assertExists(element(app, labelled: "Wallet, 0\(gap)€, default account"), "The card shows the euro account")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.account(wallet)?.currency, "EUR")
+        XCTAssertEqual(other.snapshot.account(wallet)?.color, "red")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+
+        // The category editor, opened on Food before it is renamed elsewhere.
+        app.buttons["Settings"].tap()
+        // The tab bar under the sheet has a Categories button too.
+        let link = app.buttons.matching(NSPredicate(format: "label == %@", "Categories")).allElementsBoundByIndex
+            .first { $0.isHittable }
+        try XCTUnwrap(link, "Settings lists the categories").tap()
+        assertExists(button(app, "BEGINSWITH", "Food"), "The category is listed")
+        button(app, "BEGINSWITH", "Food").tap()
+        let name = app.textFields["Name"]
+        assertExists(name, "The category form opens")
+        XCTAssertEqual(name.value as? String, "Food")
+        try other.apply(.updateCategory(food, CategoryDraft(kind: .expense, name: "Groceries", icon: "cart", color: "sky")))
+        app.buttons["red"].tap()
+        app.buttons["Save"].tap()
+        assertExists(
+            text(app, startingWith: "This category was changed somewhere else"), "The editor says why nothing was saved"
+        )
+        XCTAssertEqual(name.value as? String, "Groceries", "The editor shows the category as it is now")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.category(food)?.name, "Groceries", "The rename was not undone")
+        XCTAssertEqual(other.snapshot.category(food)?.color, "sky")
+        app.buttons["red"].tap()
+        app.buttons["Save"].tap()
+        assertExists(button(app, "BEGINSWITH", "Groceries"), "The list shows the renamed category")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.category(food)?.name, "Groceries")
+        XCTAssertEqual(other.snapshot.category(food)?.color, "red")
+    }
+
+    /// The Balance sheet opens at 100 USD, and another connection records an expense of 20.
+    /// Save, with the field as it opened, sent the 100 as the real balance and posted an
+    /// adjustment of +20 that undid the expense.
+    @MainActor
+    func testUntouchedBalanceFieldPostsNoCorrection() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, food) = try walletAndFood(in: other)
+        try other.apply(.setBalance(accountID: wallet, target: Amount(100), day: LedgerDay.today(), note: ""))
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts"])
+        button(app, "BEGINSWITH", "Wallet, 100").tap()
+        app.buttons["account-action-Balance"].tap()
+        let field = app.textFields["Actual balance"]
+        assertExists(field, "The Balance sheet opens")
+        XCTAssertEqual(field.value as? String, "100")
+
+        try other.apply(.recordEntry(
+            EntryDraft(kind: .expense, day: LedgerDay.today(), accountID: wallet, amount: Amount(20), categoryID: food)
+        ))
+        app.buttons["Save"].tap()
+        assertExists(
+            app.staticTexts["The balance changed somewhere else while this was open. It is shown as it is now."],
+            "Nothing was entered, so nothing is corrected"
+        )
+        XCTAssertEqual(field.value as? String, "80", "The field shows the balance the ledger holds now")
+        keepScreenshot(of: app, named: "balance-untouched-after-another-writer")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.balance(of: wallet), Amount(80), "The expense stands")
+        XCTAssertEqual(other.snapshot.entries.filter { $0.kind == .adjustment }.count, 1, "No correction was posted")
+        // Saved again as it stands, the field has nothing to correct.
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["The balance already matches."], "The field repeats the ledger's balance")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.entries.filter { $0.kind == .adjustment }.count, 1, "Still no correction")
+
+        // A balance that is typed is a statement about the real account, and is corrected to.
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 2) + "100")
+        app.buttons["Save"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5), "The sheet closes")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.balance(of: wallet), Amount(100))
+        XCTAssertEqual(other.snapshot.entries.filter { $0.kind == .adjustment }.count, 2, "The typed balance is corrected to")
+    }
+
+    /// A new expense is about to be filed under a subcategory when another connection
+    /// archives it. The ledger checked only the kind of the category, and the expense went
+    /// under a subcategory that no picker shows.
+    @MainActor
+    func testSubcategoryArchivedElsewhereTakesNoNewEntry() throws {
+        let (scratch, other) = try emptyScratch()
+        _ = try XCTUnwrap(try other.apply(.createAccount(
+            AccountDraft(name: "Wallet", currency: "USD", icon: "banknote", color: "green")
+        )))
+        let books = try XCTUnwrap(try other.apply(.createCategory(
+            CategoryDraft(kind: .expense, name: "Books", icon: "book", color: "sky")
+        )))
+        let pocket = try XCTUnwrap(try other.apply(.createCategory(
+            CategoryDraft(kind: .expense, parentID: books, name: "Pocket", icon: "book", color: "sky")
+        )))
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        app.buttons["Add entry"].tap()
+        app.buttons["Books"].tap()
+        app.buttons["Pocket"].tap()
+        type("5", on: app)
+        try other.apply(.setCategoryArchived(pocket, true))
+        app.buttons["Save"].tap()
+        assertExists(
+            app.staticTexts["That category is archived. Choose another one, or restore it first."],
+            "The form says why nothing was saved"
+        )
+        let chip = app.buttons["Pocket, archived"]
+        assertExists(chip, "The subcategory the form holds is shown as archived")
+        XCTAssertTrue(chip.isSelected)
+        keepScreenshot(of: app, named: "entry-subcategory-archived-elsewhere")
+        try other.refresh()
+        XCTAssertTrue(other.snapshot.entries.isEmpty, "Nothing was filed under the archived subcategory")
+
+        // Let go of, it is no longer offered, and the expense goes to its parent.
+        chip.tap()
+        XCTAssertTrue(chip.waitForNonExistence(timeout: 5), "The archived subcategory is not offered again")
+        app.buttons["Save"].tap()
+        assertExists(button(app, "BEGINSWITH", "Expense, Books, Wallet, \(minus)5"), "The expense is saved under the parent")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.entries.map(\.categoryID), [books])
+    }
+
+    /// Two accounts were given one name and one currency. Both read `Cash (USD)` in every
+    /// menu, and nothing showed which of them an entry would go to.
+    @MainActor
+    func testAccountsOfOneNameAndCurrencyAreNumbered() throws {
+        let (scratch, other) = try emptyScratch()
+        var accounts: [UUID] = []
+        for balance in [10, 7] {
+            let id = try XCTUnwrap(try other.apply(.createAccount(
+                AccountDraft(name: "Cash", currency: "USD", icon: "banknote", color: "green")
+            )))
+            try other.apply(.setBalance(accountID: id, target: Amount(balance), day: LedgerDay.today(), note: ""))
+            accounts.append(id)
+        }
+        let food = try XCTUnwrap(try other.apply(.createCategory(
+            CategoryDraft(kind: .expense, name: "Food", icon: "cart", color: "sky")
+        )))
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        button(app, "BEGINSWITH", "All accounts, ").tap()
+        assertExists(app.buttons["Cash (USD) #1"], "The first of the two is numbered")
+        assertExists(app.buttons["Cash (USD) #2"], "So is the second")
+        keepScreenshot(of: app, named: "scope-menu-numbered-accounts")
+        app.buttons["Cash (USD) #2"].tap()
+        assertExists(element(app, labelled: "Cash (USD) #2, 7\(gap)$"), "The header names the account as the menu did")
+        keepScreenshot(of: app, named: "header-numbered-account")
+        button(app, "BEGINSWITH", "Cash (USD) #2, 7").tap()
+        app.buttons["All accounts"].tap()
+
+        // The entry form names the account it will use, and the one chosen from its menu.
+        app.buttons["Add entry"].tap()
+        app.buttons["Food"].tap()
+        button(app, "BEGINSWITH", "Account, Cash (USD) #").tap()
+        app.buttons["Cash (USD) #2"].tap()
+        assertExists(app.buttons["Account, Cash (USD) #2"], "The card shows which of the two was chosen")
+        keepScreenshot(of: app, named: "entry-numbered-account")
+        type("3", on: app)
+        app.buttons["Save"].tap()
+        assertExists(button(app, "BEGINSWITH", "Expense, Food, Cash, \(minus)3"), "The expense is saved")
+        try other.refresh()
+        let expense = try XCTUnwrap(other.snapshot.entries.first { $0.categoryID == food })
+        XCTAssertEqual(expense.postings.map(\.accountID), [accounts[1]], "It went to the account the card named")
+
+        // A transfer names both of its accounts.
+        app.buttons["Add entry"].tap()
+        app.buttons["TRANSFER"].tap()
+        let destination = button(app, "BEGINSWITH", "Cash (USD) #")
+        assertExists(destination, "The destination list numbers the account too")
+        destination.tap()
+        let source = button(app, "BEGINSWITH", "Account, Cash (USD) #")
+        let target = button(app, "BEGINSWITH", "Receiving account, Cash (USD) #")
+        assertExists(target, "The receiving card names its account")
+        XCTAssertEqual(
+            Set([source.label.suffix(2), target.label.suffix(2)]), ["#1", "#2"], "The two cards name the two accounts"
+        )
+        keepScreenshot(of: app, named: "transfer-numbered-accounts")
+    }
+
+    /// `first` and a line break, pasted before a note of `second`, came out as `firstsecond`
+    /// with the keyboard gone: the pasted break was taken for the Return key.
+    @MainActor
+    func testPastedLineBreakStaysInTheNote() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, food) = try walletAndFood(in: other)
+        let entry = try XCTUnwrap(try other.apply(.recordEntry(EntryDraft(
+            kind: .expense, day: LedgerDay.today(), accountID: wallet, amount: Amount(5), categoryID: food,
+            note: "second"
+        ))))
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        button(app, "BEGINSWITH", "Expense, Food, Wallet").tap()
+        let note = noteField(app)
+        assertExists(note, "The editor opens")
+        XCTAssertEqual(note.value as? String, "second")
+
+        // The caret goes before the note, and the edit menu pastes there.
+        UIPasteboard.general.string = "first\n"
+        let start = note.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).withOffset(CGVector(dx: 1, dy: 0))
+        start.tap()
+        assertExists(app.keyboards.firstMatch, "The note takes the keyboard")
+        let paste = app.menuItems["Paste"]
+        for _ in 0..<3 where !paste.exists {
+            start.tap()
+            _ = paste.waitForExistence(timeout: 2)
+        }
+        assertExists(paste, "The edit menu offers Paste")
+        paste.tap()
+        let pasted = NSPredicate(format: "value == %@", "first\nsecond")
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [expectation(for: pasted, evaluatedWith: note)], timeout: 5), .completed,
+            "The pasted line keeps its break: \((note.value as? String ?? "").debugDescription)"
+        )
+        XCTAssertTrue(app.keyboards.firstMatch.exists, "A pasted break does not end the note")
+        keepScreenshot(of: app, named: "entry-pasted-note")
+
+        // The Return key still ends the note and adds nothing to it.
+        note.typeText("\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "Return closes the keyboard")
+        XCTAssertEqual(note.value as? String, "first\nsecond")
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.buttons["Delete entry"].waitForNonExistence(timeout: 5), "The editor closes")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.entry(entry)?.note, "first\nsecond")
     }
 
     /// Another connection raises a 5 USD expense to 18 USD while its editor is open. Saving
@@ -315,8 +646,8 @@ final class OtherWriterTests: XCTestCase {
         XCTAssertTrue(app.buttons["Card"].exists, "A name of its own stays as it is")
         keepScreenshot(of: app, named: "scope-menu-same-names")
         app.buttons["Cash (EUR)"].tap()
-        assertExists(element(app, labelled: "Cash, 4\(gap)€"), "The menu item opens the account it named")
-        button(app, "BEGINSWITH", "Cash, 4").tap()
+        assertExists(element(app, labelled: "Cash (EUR), 4\(gap)€"), "The header names the account as the menu did")
+        button(app, "BEGINSWITH", "Cash (EUR), 4").tap()
         app.buttons["All accounts"].tap()
 
         // The entry filed under the archived subcategory shows it, marked and selected.
@@ -328,8 +659,8 @@ final class OtherWriterTests: XCTestCase {
         XCTAssertTrue(app.buttons["Pocket"].exists, "The active subcategory is offered beside it")
         keepScreenshot(of: app, named: "entry-archived-subcategory")
 
-        // The account menu of the form tells the two accounts apart too.
-        app.buttons["Account, Cash"].tap()
+        // The account card of the form and its menu tell the two accounts apart too.
+        app.buttons["Account, Cash (USD)"].tap()
         assertExists(app.buttons["Cash (EUR)"], "The account menu names the currency")
         app.buttons["Cash (USD)"].tap()
         app.buttons["Cancel"].tap()

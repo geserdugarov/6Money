@@ -357,11 +357,29 @@ struct BalanceSheet: View {
                 form?.setDay(LedgerDay(date: value), in: model.snapshot)
                 problem = nil
             }
+            // A field that was not edited shows the ledger's balance, also after the app has
+            // taken in what another writer did.
+            .onChange(of: model.snapshot.changeSequence) {
+                form?.follow(model.snapshot)
+            }
         }
     }
 
     private func save() {
-        guard let form, let target = form.target else {
+        guard let form else { return }
+        guard form.isEdited else {
+            // Nothing was typed, so there is no balance to correct to. The field repeats what
+            // the ledger held when the sheet opened. Sent as a target, it would be compared
+            // with the balance the file holds now, and an expense another writer recorded
+            // since would be undone by an adjustment. The field is brought up to date instead.
+            model.catchUpWithFile()
+            self.form?.follow(model.snapshot)
+            problem = self.form?.text == form.text
+                ? LedgerError.nothingToAdjust.errorDescription
+                : "The balance changed somewhere else while this was open. It is shown as it is now."
+            return
+        }
+        guard let target = form.target else {
             problem = "Enter a number, such as 1250,50."
             return
         }

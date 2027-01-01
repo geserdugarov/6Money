@@ -147,7 +147,7 @@ final class AppModel {
     }
 
     /// Reads the file again when another writer has changed it since the snapshot on screen.
-    private func catchUpWithFile() {
+    func catchUpWithFile() {
         guard (try? store.isCurrent()) != true else { return }
         try? store.refresh()
         adoptSnapshot()

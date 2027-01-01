@@ -74,6 +74,9 @@ struct AccountEditView: View {
     @State private var currency = ""
     @State private var icon = Appearance.accountIcons[0]
     @State private var color = Appearance.colors[4]
+    /// The revision of the account the fields were filled in from. Save names it, and the
+    /// ledger refuses the draft when the account has been saved again since.
+    @State private var revision: Int?
     @State private var problem: String?
     @State private var loaded = false
 
@@ -136,10 +139,7 @@ struct AccountEditView: View {
                 guard !loaded else { return }
                 loaded = true
                 if let existing {
-                    name = existing.name
-                    currency = existing.currency
-                    icon = existing.icon
-                    color = existing.color
+                    load(existing)
                 } else {
                     currency = model.snapshot.reportingCurrency
                     icon = Appearance.accountIcon(at: model.snapshot.accounts.count)
@@ -149,17 +149,33 @@ struct AccountEditView: View {
         }
     }
 
+    private func load(_ account: Account) {
+        name = account.name
+        currency = account.currency
+        icon = account.icon
+        color = account.color
+        revision = account.revision
+    }
+
     private func save() {
         let draft = AccountDraft(
             name: name, currency: currency.trimmingCharacters(in: .whitespaces).uppercased(), icon: icon, color: color
         )
         do {
             if let id = editor.accountID {
-                try model.run(.updateAccount(id, draft))
+                try model.run(.updateAccount(id, draft, revision: revision))
             } else {
                 try model.run(.createAccount(draft))
             }
             dismiss()
+        } catch LedgerError.accountChanged {
+            // Another writer saved the account while it was open here, and the model shows
+            // the ledger as it is by now. The fields start again from what the account holds,
+            // so the next Save changes that and puts nothing earlier back.
+            if let current = editor.accountID.flatMap(model.snapshot.account) {
+                load(current)
+            }
+            problem = LedgerError.accountChanged.errorDescription
         } catch {
             problem = AppModel.describe(error)
         }
@@ -174,6 +190,8 @@ struct CategoryEditView: View {
     @State private var name = ""
     @State private var icon = Appearance.categoryIcons[0]
     @State private var color = Appearance.colors[0]
+    /// The revision of the category the fields were filled in from, as for an account.
+    @State private var revision: Int?
     @State private var problem: String?
     @State private var loaded = false
     @State private var child: CategoryEditor?
@@ -244,9 +262,7 @@ struct CategoryEditView: View {
                 guard !loaded else { return }
                 loaded = true
                 if let existing {
-                    name = existing.name
-                    icon = existing.icon
-                    color = existing.color
+                    load(existing)
                 } else if let parent {
                     icon = parent.icon
                     color = parent.color
@@ -266,15 +282,28 @@ struct CategoryEditView: View {
         return parent == nil ? "New category" : "New subcategory"
     }
 
+    private func load(_ category: LedgerCore.Category) {
+        name = category.name
+        icon = category.icon
+        color = category.color
+        revision = category.revision
+    }
+
     private func save(parentID: UUID?) {
         let draft = CategoryDraft(kind: editor.kind, parentID: parentID, name: name, icon: icon, color: color)
         do {
             if let id = editor.categoryID {
-                try model.run(.updateCategory(id, draft))
+                try model.run(.updateCategory(id, draft, revision: revision))
             } else {
                 try model.run(.createCategory(draft))
             }
             dismiss()
+        } catch LedgerError.categoryChanged {
+            // As for an account: the fields start again from the category as it is now.
+            if let current = editor.categoryID.flatMap(model.snapshot.category) {
+                load(current)
+            }
+            problem = LedgerError.categoryChanged.errorDescription
         } catch {
             problem = AppModel.describe(error)
         }

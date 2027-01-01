@@ -54,7 +54,8 @@ public struct HeaderModel: Sendable, Equatable {
                 : "Rate needed: " + holdings.missingRates.joined(separator: ", ")
         case .account(let id):
             let account = snapshot.account(id)
-            title = account?.name ?? "Account"
+            // The scope menu's own title for the account, so the choice reads as it was made.
+            title = AccountChoice.title(of: id, in: snapshot) ?? "Account"
             missingRates = []
             total = AmountFormat.string(
                 snapshot.balance(of: id, through: today), currency: account?.currency, fraction: .whole
@@ -63,13 +64,17 @@ public struct HeaderModel: Sendable, Equatable {
     }
 }
 
-/// An account as a menu offers it: the scope menu in the header and the account menu of the
-/// entry form. The choice is made by ID. The title only has to tell the choices apart.
+/// An account as a menu offers it: the scope menu in the header, the account menu of the
+/// entry form and the list of accounts a transfer can go to. The choice is made by ID. The
+/// title only has to tell the choices apart, and the stored name stays as it is.
 public struct AccountChoice: Sendable, Equatable, Identifiable {
     public var id: UUID
     /// The account's name. Where another account among the choices reads the same, the
     /// currency code follows: `Cash (EUR)`. An import takes two accounts of one name in two
-    /// currencies, and a menu item shows no balance to tell them apart by.
+    /// currencies, and a menu item shows no balance to tell them apart by. Two accounts can
+    /// also be created or renamed into one name and one currency. Their place among the
+    /// accounts that read the same then follows, in the order of the account list:
+    /// `Cash (USD) #1` and `Cash (USD) #2`.
     public var title: String
     public var icon: String
 
@@ -78,21 +83,66 @@ public struct AccountChoice: Sendable, Equatable, Identifiable {
         choices(snapshot.activeAccounts)
     }
 
+    /// What a screen calls an account where it shows the choice that was made: the title the
+    /// menus give it among the active accounts. An archived account is in no menu and keeps
+    /// its plain name. Nil when the ledger has no such account.
+    public static func title(of id: UUID, in snapshot: LedgerSnapshot) -> String? {
+        active(in: snapshot).first { $0.id == id }?.title ?? snapshot.account(id)?.name
+    }
+
     public static func choices(_ accounts: [Account]) -> [AccountChoice] {
         // Names that differ only in the space around them look the same on screen.
-        func shown(_ account: Account) -> String {
-            account.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        struct Label: Hashable {
+            var name: String
+            var currency: String?
         }
-        var counts: [String: Int] = [:]
-        for account in accounts {
-            counts[shown(account), default: 0] += 1
-        }
-        return accounts.map { account in
-            let isAmbiguous = (counts[shown(account)] ?? 0) > 1
-            return AccountChoice(
-                id: account.id, title: isAmbiguous ? "\(account.name) (\(account.currency))" : account.name,
-                icon: account.icon
+        func label(_ account: Account, withCurrency: Bool) -> Label {
+            Label(
+                name: account.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                currency: withCurrency ? account.currency : nil
             )
+        }
+        var counts: [Label: Int] = [:]
+        for account in accounts {
+            counts[label(account, withCurrency: false), default: 0] += 1
+            counts[label(account, withCurrency: true), default: 0] += 1
+        }
+        var places: [Label: Int] = [:]
+        var titles = accounts.map { account in
+            var title = account.name
+            if (counts[label(account, withCurrency: false)] ?? 0) > 1 {
+                title += " (\(account.currency))"
+                let sameCurrency = label(account, withCurrency: true)
+                if (counts[sameCurrency] ?? 0) > 1 {
+                    places[sameCurrency, default: 0] += 1
+                    title += " #\(places[sameCurrency] ?? 1)"
+                }
+            }
+            return title
+        }
+
+        // A name can itself read like a title made here: an account called `Cash (USD) #1`
+        // beside two called `Cash`. A title that still reads like another one gets the next
+        // number that no title has.
+        func shown(_ title: String) -> String {
+            title.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var taken: [String: Int] = [:]
+        for title in titles {
+            taken[shown(title), default: 0] += 1
+        }
+        for index in titles.indices where (taken[shown(titles[index])] ?? 0) > 1 {
+            var number = 0
+            var candidate: String
+            repeat {
+                number += 1
+                candidate = "\(titles[index]) #\(number)"
+            } while taken[shown(candidate)] != nil
+            taken[shown(candidate)] = 1
+            titles[index] = candidate
+        }
+        return zip(accounts, titles).map { account, title in
+            AccountChoice(id: account.id, title: title, icon: account.icon)
         }
     }
 }
@@ -155,6 +205,9 @@ public struct AccountsScreen: Sendable, Equatable {
 public struct TransactionsScreen: Sendable, Equatable {
     public struct Row: Sendable, Equatable, Identifiable {
         public var id: UUID
+        /// The revision of the entry the row shows. A delete sent from the row names it, so
+        /// the ledger removes the entry only as it was listed.
+        public var revision: Int
         public var title: String
         /// The account the entry belongs to, or a transfer's source.
         public var subtitle: String
@@ -238,7 +291,8 @@ public struct TransactionsScreen: Sendable, Equatable {
             amount = (entry.kind == .income ? "+" : AmountFormat.minus) + amount
         }
         var row = Row(
-            id: entry.id, title: "", subtitle: account?.name ?? "", subtitleIcon: account?.icon ?? "creditcard",
+            id: entry.id, revision: entry.revision, title: "", subtitle: account?.name ?? "",
+            subtitleIcon: account?.icon ?? "creditcard",
             note: entry.note, amount: amount, tone: .neutral, icon: "questionmark", color: "gray",
             isAccountTile: false, accessibilityLabel: ""
         )

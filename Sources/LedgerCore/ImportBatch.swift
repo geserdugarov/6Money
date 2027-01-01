@@ -44,7 +44,12 @@ public struct ImportBatch: Sendable {
 
 extension ImportBatch {
     /// Checks that the batch holds something and that its records fit together, so committing
-    /// it cannot leave a ledger that fails to load.
+    /// it cannot leave a ledger that fails to load, or one that contradicts its own receipt.
+    ///
+    /// The batch is a value with public fields. What the planner works out is checked again
+    /// here: every file row keeps to the cutoff day, an applied row and its entry name each
+    /// other, each account reaches the closing balance the receipt records for it, and the
+    /// opening value plus the entries make the value of those balances.
     public func validate() throws {
         func invalid(_ reason: String) -> LedgerError { .invalidImport(reason) }
         guard !accounts.isEmpty else { throw invalid("The file has no accounts or transactions.") }
@@ -52,10 +57,12 @@ extension ImportBatch {
             throw LedgerError.invalidCurrency(reportingCurrency)
         }
 
-        var accountIDs = Set<UUID>()
+        var accountCurrencies: [UUID: String] = [:]
         var hasDefault = false
         for account in accounts {
-            guard accountIDs.insert(account.id).inserted else { throw invalid("An account appears twice.") }
+            guard accountCurrencies.updateValue(account.currency, forKey: account.id) == nil else {
+                throw invalid("An account appears twice.")
+            }
             if account.isDefault {
                 guard !account.isArchived, !hasDefault else {
                     throw invalid("Only one active account can be the default.")
@@ -90,13 +97,15 @@ extension ImportBatch {
             }
         }
 
-        var entryIDs = Set<UUID>()
+        var entriesByID: [UUID: Entry] = [:]
         for entry in entries {
-            guard entryIDs.insert(entry.id).inserted else { throw invalid("An entry appears twice.") }
+            guard entriesByID.updateValue(entry, forKey: entry.id) == nil else {
+                throw invalid("An entry appears twice.")
+            }
             guard entry.postings.count == (entry.kind == .transfer ? 2 : 1) else {
                 throw invalid("An entry has the wrong number of postings.")
             }
-            guard entry.postings.allSatisfy({ accountIDs.contains($0.accountID) }) else {
+            guard entry.postings.allSatisfy({ accountCurrencies[$0.accountID] != nil }) else {
                 throw invalid("An entry names an account outside the import.")
             }
             // The closing balances are true at the end of the cutoff day, and every opening is
@@ -152,9 +161,10 @@ extension ImportBatch {
             }
         }
 
-        var opened = Set<UUID>()
+        var openingAmounts: [UUID: Amount] = [:]
         for opening in openings {
-            guard accountIDs.contains(opening.accountID), opened.insert(opening.accountID).inserted else {
+            guard accountCurrencies[opening.accountID] != nil,
+                  openingAmounts.updateValue(opening.amount, forKey: opening.accountID) == nil else {
                 throw invalid("An opening balance has no account of its own.")
             }
         }
@@ -167,6 +177,7 @@ extension ImportBatch {
                 throw invalid("The opening value is for another day than the closing balances.")
             }
         }
+        var rateValues: [String: Amount] = [reportingCurrency: .one]
         for rate in rates {
             // The same limits as a rate saved in Settings, so an imported one can be saved
             // again unchanged.
@@ -176,6 +187,80 @@ extension ImportBatch {
             }
             guard rate.day == cutoffDay else {
                 throw invalid("An exchange rate is for another day than the closing balances.")
+            }
+            guard rateValues.updateValue(rate.value, forKey: rate.currency) == nil else {
+                throw invalid("A currency has two exchange rates.")
+            }
+        }
+
+        var linkedEntries = Set<UUID>()
+        for row in rows {
+            // A row set aside for another error still shows that the file reaches its day.
+            // With the cutoff before it, the closing balances would be taken for a day the
+            // file had already moved past.
+            if let day = row.day, day > cutoffDay {
+                throw invalid("A file row is dated after the day of the closing balances.")
+            }
+            switch row.outcome {
+            case .applied:
+                // Deleting an entry marks the row that names it. A row that named another
+                // entry would stay applied beside the tombstone of the one it was made into.
+                guard let entryID = row.entryID, let entry = entriesByID[entryID],
+                      entry.receiptID == receiptID, entry.sourceOrdinal == row.ordinal,
+                      entry.day == row.day, linkedEntries.insert(entryID).inserted else {
+                    throw invalid("An applied file row does not match the entry made from it.")
+                }
+            case .skippedWithError:
+                guard row.entryID == nil else { throw invalid("A skipped file row names an entry.") }
+            case .deleted:
+                // Only deleting an imported entry marks its row, under that deletion's change.
+                throw invalid("A file row is marked as deleted before it is imported.")
+            }
+        }
+        for entry in entries where entry.receiptID != nil || entry.sourceOrdinal != nil {
+            guard linkedEntries.contains(entry.id) else {
+                throw invalid("An entry names a file row that is not its own.")
+            }
+        }
+
+        // The receipt keeps each closing balance as what its account held at the end of the
+        // cutoff day. The opening and the postings, all dated by then, have to make it.
+        var movements: [UUID: Amount] = [:]
+        var contributions = Amount.zero
+        for entry in entries {
+            for posting in entry.postings {
+                movements[posting.accountID, default: .zero] += posting.amount
+            }
+            contributions += entry.reportingAmount
+        }
+        var closed = Set<UUID>()
+        var closingValue: Amount? = .zero
+        for closing in closings {
+            guard accountCurrencies[closing.accountID] == closing.currency,
+                  closed.insert(closing.accountID).inserted else {
+                throw invalid("A closing balance has no account of its own.")
+            }
+            guard let opening = openingAmounts[closing.accountID] else {
+                throw invalid("A closing balance has no opening balance to work back to.")
+            }
+            guard opening + (movements[closing.accountID] ?? .zero) == closing.balance else {
+                throw invalid("An account does not reach its closing balance.")
+            }
+            closingValue = rateValues[closing.currency].flatMap { rate in
+                closingValue.map { $0 + closing.balance.multiplied(by: rate) }
+            }
+        }
+        if let reportingOpening {
+            // The opening value is what the closing balances were worth minus what the
+            // entries contributed, so the recorded balance ends the cutoff day at that worth.
+            guard reportingOpening.amount + contributions == reportingOpening.cutoffValue else {
+                throw invalid("The opening value and the entries do not make the value of the closing balances.")
+            }
+            // Valued with rates, that worth is the closing balances at the batch's own rates.
+            if !closings.isEmpty, reportingOpening.method == "rates" {
+                guard closingValue == reportingOpening.cutoffValue else {
+                    throw invalid("The closing balances are not worth what the opening value was worked out from.")
+                }
             }
         }
     }
@@ -204,6 +289,10 @@ public struct ReceiptRow: Sendable, Hashable {
     public var id: UUID
     /// Zero-based position among the file's transaction records.
     public var ordinal: Int
+    /// The day in the record's date field, or nil when that field is unreadable. An applied
+    /// row keeps the day its entry was imported on, whatever an edit does to the entry later.
+    /// A skipped row keeps the day too: the file reaches it, so the cutoff cannot be earlier.
+    public var day: LedgerDay?
     /// SHA-256 of the canonical source fields. Nil when the record failed validation.
     public var fingerprint: String?
     public var outcome: Outcome
@@ -213,11 +302,12 @@ public struct ReceiptRow: Sendable, Hashable {
     public var error: String?
 
     public init(
-        id: UUID, ordinal: Int, fingerprint: String?, outcome: Outcome, entryID: UUID?,
+        id: UUID, ordinal: Int, day: LedgerDay?, fingerprint: String?, outcome: Outcome, entryID: UUID?,
         source: [String], error: String?
     ) {
         self.id = id
         self.ordinal = ordinal
+        self.day = day
         self.fingerprint = fingerprint
         self.outcome = outcome
         self.entryID = entryID

@@ -631,6 +631,157 @@ func exportData(rows: [String], closings: [String]) -> Data {
         #expect(try store.receiptRows(changedAfter: 0).isEmpty)
     }
 
+    /// The planner refuses a cutoff before the day of a row it sets aside. The same batch
+    /// with its cutoff moved back was committed: a skipped row carried no day to check.
+    @Test func skippedRowKeepsItsDayForTheStoreToCheck() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "03.03.2024,Expense,Stage wallet,Props,abc,USD,1,USD,,",
+                "02.03.2024,Expense,Stage wallet,Props,3,USD,3,USD,,",
+                "31.02.2024,Expense,Stage wallet,Props,3,USD,3,USD,,",
+            ],
+            closings: ["Stage wallet,7,USD"]
+        ))
+        let batch = try ImportPlanner.plan(
+            export, options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-03"))
+        )
+        #expect(batch.rows.map(\.outcome) == [.skippedWithError, .applied, .skippedWithError])
+        #expect(batch.rows.map(\.day) == [day("2024-03-03"), day("2024-03-02"), nil])
+
+        // Everything dated moves to March 2 with the cutoff. The entry is within it, the
+        // opening still reaches the closing balance, and only the skipped row is later.
+        var moved = batch
+        moved.cutoffDay = day("2024-03-02")
+        moved.reportingOpening?.cutoffDay = day("2024-03-02")
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        #expect(throws: LedgerError.invalidImport("A file row is dated after the day of the closing balances.")) {
+            try store.apply(.importBatch(moved))
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+        #expect(try store.receiptRows(changedAfter: 0).isEmpty)
+
+        // A row with no readable date holds the cutoff to nothing, and the batch as planned
+        // goes in.
+        try store.apply(.importBatch(batch))
+        #expect(store.snapshot.entries.count == 1)
+        #expect(try store.receiptRows(changedAfter: 0).count == 3)
+    }
+
+    /// A batch is a value with public fields. One with an opening of 1 beside a closing
+    /// balance of 10 was committed, and the receipt then recorded a balance that the ledger
+    /// did not have on that day.
+    @Test func batchReachesTheClosingBalancesItRecords() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        try batch.validate()
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        func refused(_ reason: String, _ change: (inout ImportBatch) -> Void) {
+            var broken = batch
+            change(&broken)
+            #expect(throws: LedgerError.invalidImport(reason)) { try store.apply(.importBatch(broken)) }
+        }
+        let envelope = try #require(batch.accounts.first { $0.name == "Envelope USD" }).id
+        let opening = try #require(batch.openings.firstIndex { $0.accountID == envelope })
+        let closing = try #require(batch.closings.firstIndex { $0.accountID == envelope })
+        let income = try #require(batch.entries.firstIndex { $0.kind == .income })
+        #expect(batch.openings[opening].amount.isZero)
+        #expect(batch.closings[closing].balance == amount("10"))
+        #expect(batch.reportingOpening?.amount == amount("6.5"))
+        #expect(batch.reportingOpening?.cutoffValue == amount("17.5"))
+
+        // Each account: its opening and its postings make its closing balance.
+        let short = "An account does not reach its closing balance."
+        refused(short) { $0.openings[opening].amount = amount("1") }
+        refused(short) { $0.closings[closing].balance = amount("15") }
+        refused(short) { $0.entries[income].postings[0].amount = amount("21") }
+        refused("A closing balance has no opening balance to work back to.") { $0.openings.remove(at: opening) }
+        let stray = "A closing balance has no account of its own."
+        refused(stray) { $0.closings[closing].accountID = UUID() }
+        refused(stray) { $0.closings[closing].currency = "EUR" }
+        refused(stray) { $0.closings.append($0.closings[closing]) }
+
+        // All accounts: the opening value and what the entries add make the cutoff value.
+        let unequal = "The opening value and the entries do not make the value of the closing balances."
+        refused(unequal) { $0.entries[income].reportingAmount = amount("25") }
+        refused(unequal) { $0.reportingOpening?.amount = amount("1") }
+        refused(unequal) { $0.reportingOpening?.cutoffValue = amount("20") }
+        // And the cutoff value is the closing balances at the batch's own rates.
+        let unvalued = "The closing balances are not worth what the opening value was worked out from."
+        func shifted(_ batch: inout ImportBatch) {
+            batch.reportingOpening?.amount = amount("7.5")
+            batch.reportingOpening?.cutoffValue = amount("18.5")
+        }
+        refused(unvalued, shifted)
+        refused(unvalued) { $0.rates[0].value = amount("2") }
+        refused(unvalued) { $0.rates = [] }
+        // A total that was supplied has no rates to be checked against.
+        var supplied = batch
+        shifted(&supplied)
+        supplied.reportingOpening?.method = "total"
+        try supplied.validate()
+
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+        #expect(try store.receiptRows(changedAfter: 0).isEmpty)
+        try store.apply(.importBatch(batch))
+        for closing in batch.closings {
+            #expect(store.snapshot.balance(of: closing.accountID, through: batch.cutoffDay) == closing.balance)
+        }
+        #expect(store.snapshot.holdings(on: batch.cutoffDay).total == amount("17.5"))
+    }
+
+    /// Deleting an imported entry marks the receipt row that names it. A batch whose applied
+    /// row named another entry was committed, so that row stayed applied beside the
+    /// tombstone of the entry made from it.
+    @Test func appliedRowsAndTheirEntriesNameEachOther() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        func refused(_ reason: String, _ change: (inout ImportBatch) -> Void) {
+            var broken = batch
+            change(&broken)
+            #expect(throws: LedgerError.invalidImport(reason)) { try store.apply(.importBatch(broken)) }
+        }
+        #expect(batch.rows.map(\.outcome) == [.applied, .applied, .applied, .applied])
+        #expect(batch.rows.map(\.day) == [day("2024-03-02"), day("2024-03-02"), day("2024-03-02"), day("2024-03-01")])
+        let income = try #require(batch.entries.firstIndex { $0.kind == .income })
+        #expect(batch.rows[3].entryID == batch.entries[income].id)
+
+        let mismatch = "An applied file row does not match the entry made from it."
+        refused(mismatch) { $0.rows[0].entryID = UUID() }
+        refused(mismatch) { $0.rows[0].entryID = nil }
+        // Another entry of the same batch, once in place of its own and once beside it.
+        refused(mismatch) { ($0.rows[0].entryID, $0.rows[3].entryID) = ($0.rows[3].entryID, $0.rows[0].entryID) }
+        refused(mismatch) { $0.rows[0].entryID = $0.rows[1].entryID }
+        refused(mismatch) { $0.rows[3].day = day("2024-03-02") }
+        refused(mismatch) { $0.rows[3].day = nil }
+        refused(mismatch) { $0.rows[3].ordinal = 7 }
+        refused(mismatch) { $0.entries[income].sourceOrdinal = 0 }
+        refused(mismatch) { $0.entries[income].receiptID = UUID() }
+        refused(mismatch) { $0.entries[income].receiptID = nil }
+        refused("A skipped file row names an entry.") { $0.rows[3].outcome = .skippedWithError }
+        refused("A file row is marked as deleted before it is imported.") { $0.rows[3].outcome = .deleted }
+        let unclaimed = "An entry names a file row that is not its own."
+        refused(unclaimed) { $0.rows.remove(at: 3) }
+        refused(unclaimed) {
+            $0.rows[3].outcome = .skippedWithError
+            $0.rows[3].entryID = nil
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+        #expect(try store.receiptRows(changedAfter: 0).isEmpty)
+
+        // As planned, each deletion marks the row its entry came from.
+        try store.apply(.importBatch(batch))
+        try store.apply(.deleteEntry(batch.entries[income].id))
+        #expect(try store.receiptRows(changedAfter: 0).map(\.outcome) == [.applied, .applied, .applied, .deleted])
+    }
+
     /// The CSV grammar takes a zero amount, and the ledger asked for more than zero on every
     /// later save, so such an entry could not even have its note changed.
     @Test func importedZeroAmountsSurviveUnrelatedEdits() throws {

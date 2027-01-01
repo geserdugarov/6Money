@@ -42,6 +42,9 @@ public final class LedgerStore {
     public private(set) var snapshot: LedgerSnapshot
 
     /// Opens or creates the ledger file at `path`. Pass `:memory:` for a throwaway ledger.
+    /// `defaultCurrency` is what a new ledger reports in. A code that is not a currency is
+    /// refused with `LedgerError.invalidCurrency`, and no ledger is created. An existing
+    /// ledger keeps the currency it has.
     public init(path: String, defaultCurrency: String = "USD") throws {
         let database = try SQLiteDatabase(path: path)
         try Schema.migrate(database, defaultCurrency: defaultCurrency)
@@ -220,8 +223,13 @@ public final class LedgerStore {
             try insert(account, change)
             return account.id
 
-        case .updateAccount(let id, let draft):
+        case .updateAccount(let id, let draft, let revision):
             guard let existing = snapshot.account(id) else { throw LedgerError.unknownAccount }
+            // The draft repeats every field its editor loaded. If the account was saved again
+            // since, a change of icon would put the earlier name and currency back.
+            guard (revision ?? self.snapshot.account(id)?.revision) == existing.revision else {
+                throw LedgerError.accountChanged
+            }
             let draft = try validated(draft, keeping: existing.name)
             if draft.currency != existing.currency, existing.isCurrencyLocked {
                 throw LedgerError.currencyLocked
@@ -274,8 +282,11 @@ public final class LedgerStore {
             try insert(category, change)
             return category.id
 
-        case .updateCategory(let id, let draft):
+        case .updateCategory(let id, let draft, let revision):
             guard let existing = snapshot.category(id) else { throw LedgerError.unknownCategory }
+            guard (revision ?? self.snapshot.category(id)?.revision) == existing.revision else {
+                throw LedgerError.categoryChanged
+            }
             let name = try validatedName(draft.name, keeping: existing.name)
             try database.run(
                 """
@@ -326,8 +337,14 @@ public final class LedgerStore {
             try insert(resolved.postings, entryID: id, change)
             return nil
 
-        case .deleteEntry(let id):
-            guard snapshot.entry(id) != nil else { throw LedgerError.unknownEntry }
+        case .deleteEntry(let id, let revision):
+            guard let existing = snapshot.entry(id) else { throw LedgerError.unknownEntry }
+            // The delete was sent from a row or an editor showing one revision of the entry.
+            // If the entry was saved again since, what would go is an entry its caller has
+            // not seen, so it stays, and no deletion marker is written.
+            guard (revision ?? self.snapshot.entry(id)?.revision) == existing.revision else {
+                throw LedgerError.entryChanged
+            }
             try database.run("DELETE FROM entry WHERE id = ?", [.text(id.sqlText)])
             try database.run(
                 "INSERT OR REPLACE INTO tombstone (record_type, record_id, change_seq) VALUES ('entry', ?, ?)",
@@ -471,12 +488,12 @@ public final class LedgerStore {
             try database.run(
                 """
                 INSERT INTO receipt_row
-                    (receipt_id, ordinal, id, fingerprint, outcome, entry_id, source, error, change_seq)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (receipt_id, ordinal, id, day, fingerprint, outcome, entry_id, source, error, change_seq)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                [.text(receipt), .integer(row.ordinal), .text(row.id.sqlText), .optional(row.fingerprint),
-                 .text(row.outcome.rawValue), .optional(row.entryID?.sqlText), .text(source),
-                 .optional(row.error), .integer(change)]
+                [.text(receipt), .integer(row.ordinal), .text(row.id.sqlText), .optional(row.day?.iso),
+                 .optional(row.fingerprint), .text(row.outcome.rawValue), .optional(row.entryID?.sqlText),
+                 .text(source), .optional(row.error), .integer(change)]
             )
         }
         for closing in batch.closings {

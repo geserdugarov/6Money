@@ -1,47 +1,23 @@
 import Foundation
 
-/// Reads what the note field reports after each edit.
+/// Reads what the note field is about to take in.
 ///
 /// The field grows to a second line, and a field that does so takes the Return key as a line
 /// break in its text. The entry form uses that key to finish the note instead. A note can
 /// also hold line breaks of its own: an imported one keeps them, and so does pasted text.
-/// Only the break the key has just typed is the key.
+///
+/// The field's control reports each edit before it happens, as the text the edit puts in.
+/// That is where the key can be told from a paste. The note before and after cannot: the key
+/// with an autocorrected word before it and a pasted line both add text that ends in a break.
 public enum NoteInput {
-    public struct Edit: Sendable, Equatable {
-        /// What the field should hold: the new text, without the line break of a Return.
-        public var text: String
-        /// True when the edit was the Return key, which ends the editing.
-        public var isSubmitted: Bool
-    }
-
-    /// Compares the field's text before and after one edit.
+    /// True when `replacement`, the text one edit puts in, is the Return key: one line break
+    /// and nothing else. The key ends the editing and adds nothing to the note.
     ///
-    /// The Return key adds one line break where the cursor is, at the end of whatever else
-    /// the edit replaced: autocorrection can settle the word before it in the same step.
-    /// Every other line break is content and stays, also one that the changed text holds
-    /// further in, as in pasted lines.
-    public static func edit(from old: String, to new: String) -> Edit {
-        let before = Array(old.unicodeScalars)
-        let after = Array(new.unicodeScalars)
-        var prefix = 0
-        while prefix < before.count, prefix < after.count, before[prefix] == after[prefix] {
-            prefix += 1
-        }
-        var suffix = 0
-        while suffix < before.count - prefix, suffix < after.count - prefix,
-              before[before.count - 1 - suffix] == after[after.count - 1 - suffix] {
-            suffix += 1
-        }
-        let removed = before[prefix..<(before.count - suffix)]
-        let added = after[prefix..<(after.count - suffix)]
-        let lineBreak: Unicode.Scalar = "\n"
-        guard added.last == lineBreak, added.dropLast().allSatisfy({ $0 != lineBreak }),
-              removed.allSatisfy({ $0 != lineBreak }) else {
-            return Edit(text: new, isSubmitted: false)
-        }
-        var kept = String.UnicodeScalarView()
-        kept.append(contentsOf: after[..<(after.count - suffix - 1)])
-        kept.append(contentsOf: after[(after.count - suffix)...])
-        return Edit(text: String(kept), isSubmitted: true)
+    /// Autocorrection settles the word before the cursor as an edit of its own, ahead of the
+    /// key. Pasted text arrives whole, so a break it holds or ends in comes with other
+    /// characters and stays in the note. Text that is one break and nothing else reads like
+    /// the key, so the control passes `pasted` for an edit that comes from its Paste command.
+    public static func isReturnKey(_ replacement: String, pasted: Bool = false) -> Bool {
+        !pasted && replacement == "\n"
     }
 }
