@@ -451,6 +451,101 @@ final class FirstFailure: @unchecked Sendable {
         #expect(try ledger.open().snapshot.rate(for: "EUR") == Amount(165))
     }
 
+    /// A rate editor opens for the euro under USD, with no quote, and 1.10 is typed. Another
+    /// connection makes JPY the default currency, and an unrelated command brings the
+    /// editor's store up to date. Neither currency has a quote for the euro, so nothing
+    /// looked changed, and Save stored 1.10 yen for a euro.
+    @Test func rateTypedUnderOneDefaultCurrencyIsNotSavedUnderAnother() throws {
+        let ledger = try TemporaryLedger()
+        let writer = try ledger.open()
+        _ = try addAccount(writer, "Pocket", "EUR")
+        let editor = try ledger.open()
+        let date = day("2024-03-02")
+        // What the rate form holds from the moment it opens.
+        let seen = editor.snapshot.quote(for: "EUR", on: date)
+        let target = editor.snapshot.reportingCurrency
+        #expect(seen == nil)
+        #expect(target == "USD")
+        let typed = LedgerCommand.setRate(
+            currency: "EUR", day: date, value: amount("1.10"), replacing: .quote(seen, in: target)
+        )
+
+        try writer.apply(.setReportingCurrency("JPY"))
+        _ = try addCategory(editor, .expense, "Books")
+        #expect(editor.snapshot.reportingCurrency == "JPY")
+        #expect(editor.snapshot.quote(for: "EUR", on: date) == nil)
+        let before = try writer.changeSequence()
+        #expect(throws: LedgerError.currencyChanged) { try editor.apply(typed) }
+        #expect(try writer.changeSequence() == before)
+        #expect(try ledger.open().snapshot.rate(for: "EUR", on: date) == nil)
+
+        // A store that has not read the change refuses the same command.
+        let unread = try ledger.open()
+        try writer.apply(.setReportingCurrency("CHF"))
+        #expect(throws: LedgerError.currencyChanged) {
+            try unread.apply(.setRate(currency: "EUR", day: date, value: Amount(160), replacing: .quote(nil, in: "JPY")))
+        }
+        // Entered under the currency the ledger has now, the rate is saved in it.
+        try editor.refresh()
+        try editor.apply(.setRate(currency: "EUR", day: date, value: amount("0.95"), replacing: .quote(nil, in: "CHF")))
+        let saved = try ledger.open().snapshot
+        #expect(saved.reportingCurrency == "CHF")
+        #expect(saved.rate(for: "EUR", on: date) == amount("0.95"))
+    }
+
+    /// Settings opens on USD while the ledger has no movements. Another connection makes
+    /// the default currency JPY, and the first editor saves the USD it opened with. That
+    /// put USD back, with nobody having seen the JPY.
+    @Test func staleDefaultCurrencyIsNotPutBack() throws {
+        let ledger = try TemporaryLedger()
+        let editor = try ledger.open()
+        // What the currency field holds from the moment it opens.
+        let opened = editor.snapshot.reportingCurrency
+        #expect(opened == "USD")
+        let writer = try ledger.open()
+        try writer.apply(.setReportingCurrency("JPY"))
+        let saved = try writer.changeSequence()
+
+        // Named, or taken from what the store last published, the replaced currency is USD.
+        #expect(throws: LedgerError.reportingCurrencyChanged) {
+            try editor.apply(.setReportingCurrency("USD", replacing: opened))
+        }
+        #expect(throws: LedgerError.reportingCurrencyChanged) { try editor.apply(.setReportingCurrency("USD")) }
+        #expect(throws: LedgerError.reportingCurrencyChanged) { try editor.apply(.setReportingCurrency("EUR")) }
+        // A command about something else brings the store up to date. The field the save
+        // comes from still shows USD, and is still refused.
+        _ = try addCategory(editor, .expense, "Books")
+        #expect(editor.snapshot.reportingCurrency == "JPY")
+        #expect(throws: LedgerError.reportingCurrencyChanged) {
+            try editor.apply(.setReportingCurrency("USD", replacing: opened))
+        }
+        #expect(try writer.changeSequence() == saved + 1)
+        #expect(try ledger.open().snapshot.reportingCurrency == "JPY")
+        #expect(try ledger.open().preferences(changedAfter: 0).map(\.value) == ["JPY"])
+
+        // A code that is no currency is refused as that, whatever it would replace.
+        #expect(throws: LedgerError.invalidCurrency("usd")) {
+            try editor.apply(.setReportingCurrency("usd", replacing: opened))
+        }
+        // The field as it is now, showing JPY, can be changed.
+        try editor.apply(.setReportingCurrency("EUR", replacing: "JPY"))
+        #expect(try ledger.open().snapshot.reportingCurrency == "EUR")
+        // And one that repeats the currency it opened on is accepted and leaves its marker.
+        let marker = try editor.preferences(changedAfter: 0)
+        try editor.apply(.setReportingCurrency("EUR", replacing: "EUR"))
+        #expect(try editor.preferences(changedAfter: 0) == marker)
+
+        // With movements in the ledger a stale field is told that it is stale first.
+        let account = try addAccount(writer, "Wallet", "EUR")
+        try writer.apply(.setBalance(accountID: account, target: Amount(5), day: day("2024-03-02"), note: ""))
+        #expect(throws: LedgerError.reportingCurrencyChanged) {
+            try writer.apply(.setReportingCurrency("USD", replacing: "JPY"))
+        }
+        #expect(throws: LedgerError.ledgerNotEmpty) {
+            try writer.apply(.setReportingCurrency("USD", replacing: "EUR"))
+        }
+    }
+
     /// Two connections on one file. A rate editor opens on 1.25 USD per EUR, the other
     /// connection saves 2, and the editor then saves the 1.25 it opened with. That replaced
     /// the 2 unseen, and the holdings went from 22 USD back to 17.50.
@@ -483,8 +578,8 @@ final class FirstFailure: @unchecked Sendable {
         // The stale store has not read the file since, so the quote it last published is the
         // one the rate was entered over, named or not. Another value fares no better.
         #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.25")) }
-        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.25", replacing: .quote(opened))) }
-        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.3", replacing: .quote(opened))) }
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.25", replacing: .quote(opened, in: "USD"))) }
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.3", replacing: .quote(opened, in: "USD"))) }
         #expect(try writer.changeSequence() == saved)
         #expect(try holdings() == "22")
 
@@ -492,11 +587,11 @@ final class FirstFailure: @unchecked Sendable {
         // editor is still open on the first quote, and its rate is still refused.
         _ = try addCategory(stale, .expense, "Food")
         #expect(stale.snapshot.rate(for: "EUR", on: date)?.text == "2")
-        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.25", replacing: .quote(opened))) }
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.25", replacing: .quote(opened, in: "USD"))) }
         #expect(try holdings() == "22")
 
         // A rate entered over the quote as it is now is saved.
-        try stale.apply(quote("2.1", replacing: .quote(stale.snapshot.quote(for: "EUR", on: date))))
+        try stale.apply(quote("2.1", replacing: .quote(stale.snapshot.quote(for: "EUR", on: date), in: "USD")))
         #expect(try holdings() == "22.6")
 
         // A later day has no quote of its own. The one in effect there is the same one, so
@@ -508,7 +603,7 @@ final class FirstFailure: @unchecked Sendable {
         #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("2.3", on: later)) }
         #expect(try ledger.open().snapshot.rates.filter { $0.currency == "EUR" }.map(\.value.text) == ["2.1", "2.2"])
         // It leaves the day before it alone: the rate there is still entered over 2.1.
-        try stale.apply(quote("2.15", replacing: .quote(Rate(currency: "EUR", day: date, value: amount("2.1")))))
+        try stale.apply(quote("2.15", replacing: .quote(Rate(currency: "EUR", day: date, value: amount("2.1")), in: "USD")))
 
         // An editor that opened on no rate at all is refused once there is one.
         try stale.refresh()
@@ -517,7 +612,7 @@ final class FirstFailure: @unchecked Sendable {
         }
         #expect(stale.snapshot.quote(for: "GBP", on: date) == nil)
         try writer.apply(pound("1.5", .published))
-        #expect(throws: LedgerError.rateChanged) { try stale.apply(pound("1.4", .quote(nil))) }
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(pound("1.4", .quote(nil, in: "USD"))) }
         #expect(throws: LedgerError.rateChanged) { try stale.apply(pound("1.4", .published)) }
         #expect(try ledger.open().snapshot.rate(for: "GBP", on: date)?.text == "1.5")
     }
@@ -1372,6 +1467,164 @@ final class FirstFailure: @unchecked Sendable {
         #expect(first.snapshot.balance(of: account).isZero)
         #expect(try first.tombstones("entry") == [id.uuidString.lowercased()])
         #expect(throws: LedgerError.unknownEntry) { try second.apply(.deleteEntry(id, revision: kept.revision)) }
+    }
+
+    /// A batch brought an entry at the largest revision there is. SQLite adds one to it in
+    /// floating point and reads the sum back as the same number, so an edit left the
+    /// revision where it was, and a delete that named the revision from before the edit
+    /// removed the edited entry.
+    @Test func everyChangeAdvancesARevisionOrIsRefused() throws {
+        let tin = Account(id: UUID(), name: "Tin", currency: "USD", icon: "bag", color: "red", position: 0)
+        let books = LedgerCore.Category(id: UUID(), kind: .expense, name: "Books", icon: "book", color: "blue", position: 0)
+        let expense = Entry(
+            id: UUID(), day: day("2024-03-01"), sequence: 0, kind: .expense,
+            postings: [Posting(accountID: tin.id, amount: amount("-5"))], categoryID: books.id,
+            reportingAmount: amount("-5")
+        )
+        func batch(_ change: (inout ImportBatch) -> Void = { _ in }) -> ImportBatch {
+            var batch = ImportBatch(
+                receiptID: UUID(), fileDigest: "00", cutoffDay: day("2024-03-02"), reportingCurrency: "USD",
+                accounts: [tin], categories: [books], entries: [expense],
+                openings: [ImportedOpening(id: UUID(), accountID: tin.id, amount: .zero)],
+                reportingOpening: nil, rates: [], rows: [], closings: []
+            )
+            change(&batch)
+            return batch
+        }
+        let ledger = try TemporaryLedger()
+        let store = try ledger.open()
+        let unrevised = LedgerError.invalidImport("An imported record does not start at its first revision.")
+        #expect(throws: unrevised) { try store.apply(.importBatch(batch { $0.entries[0].revision = .max })) }
+        #expect(throws: unrevised) { try store.apply(.importBatch(batch { $0.entries[0].revision = 0 })) }
+        #expect(throws: unrevised) { try store.apply(.importBatch(batch { $0.accounts[0].revision = .max })) }
+        #expect(throws: unrevised) { try store.apply(.importBatch(batch { $0.categories[0].revision = 2 })) }
+        #expect(try store.changeSequence() == 0)
+        try store.apply(.importBatch(batch()))
+        #expect(store.snapshot.entry(expense.id)?.revision == 1)
+
+        // A file from elsewhere can still hold such a revision. A change that cannot
+        // advance it is refused whole, and the record stays as it was.
+        do {
+            let database = try SQLiteDatabase(path: ledger.path)
+            try database.execute(
+                """
+                UPDATE entry SET revision = 9223372036854775807;
+                UPDATE account SET revision = 9223372036854775807;
+                UPDATE category SET revision = 9223372036854775807;
+                UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'change_seq';
+                """
+            )
+        }
+        try store.refresh()
+        let shown = try #require(store.snapshot.entry(expense.id)).revision
+        #expect(shown == .max)
+        let before = try store.changeSequence()
+        var raised = EntryDraft(
+            kind: .expense, day: expense.day, accountID: tin.id, amount: amount("750"), categoryID: books.id
+        )
+        #expect(throws: SQLiteError.self) { try store.apply(.updateEntry(expense.id, raised, revision: shown)) }
+        #expect(throws: SQLiteError.self) { try store.apply(.setAccountArchived(tin.id, true)) }
+        #expect(throws: SQLiteError.self) { try store.apply(.setDefaultAccount(tin.id)) }
+        #expect(throws: SQLiteError.self) { try store.apply(.setCategoryArchived(books.id, true)) }
+        #expect(throws: SQLiteError.self) {
+            try store.apply(.updateCategory(books.id, CategoryDraft(kind: .expense, name: "Print", icon: "book", color: "blue")))
+        }
+        #expect(try store.changeSequence() == before)
+        let kept = try ledger.open().snapshot
+        #expect(kept.entry(expense.id)?.postings[0].amount.text == "-5")
+        #expect(kept.accounts.map(\.isArchived) == [false])
+        #expect(kept.accounts.map(\.isDefault) == [false])
+        #expect(kept.categories.map(\.name) == ["Books"])
+
+        // Every revision the ledger gives out itself moves on with each change.
+        let fresh = try newStore()
+        let wallet = try addAccount(fresh, "Wallet", "USD")
+        let food = try addCategory(fresh, .expense, "Food")
+        raised.accountID = wallet
+        raised.categoryID = food
+        let id = try #require(try fresh.apply(.recordEntry(raised)))
+        for step in 1...3 {
+            #expect(fresh.snapshot.entry(id)?.revision == step)
+            raised.amount = Amount(step)
+            try fresh.apply(.updateEntry(id, raised))
+        }
+        #expect(fresh.snapshot.entry(id)?.revision == 4)
+        #expect(throws: LedgerError.entryChanged) { try fresh.apply(.deleteEntry(id, revision: 3)) }
+    }
+
+    /// A batch brought an account at the largest position there is. The next account is
+    /// placed one after the last, and that sum stopped the app.
+    @Test func importedOrderStaysWithinTheImport() throws {
+        let tin = Account(id: UUID(), name: "Tin", currency: "USD", icon: "bag", color: "red", position: 0)
+        let jar = Account(id: UUID(), name: "Jar", currency: "USD", icon: "bag", color: "red", position: 1)
+        let books = LedgerCore.Category(id: UUID(), kind: .expense, name: "Books", icon: "book", color: "blue", position: 0)
+        func expense(_ sequence: Int) -> Entry {
+            Entry(
+                id: UUID(), day: day("2024-03-01"), sequence: sequence, kind: .expense,
+                postings: [Posting(accountID: tin.id, amount: amount("-5"))], categoryID: books.id,
+                reportingAmount: amount("-5")
+            )
+        }
+        func batch(_ change: (inout ImportBatch) -> Void = { _ in }) -> ImportBatch {
+            var batch = ImportBatch(
+                receiptID: UUID(), fileDigest: "00", cutoffDay: day("2024-03-02"), reportingCurrency: "USD",
+                accounts: [tin, jar], categories: [books], entries: [expense(1), expense(0)],
+                openings: [tin, jar].map { ImportedOpening(id: UUID(), accountID: $0.id, amount: .zero) },
+                reportingOpening: nil, rates: [], rows: [], closings: []
+            )
+            change(&batch)
+            return batch
+        }
+        let ledger = try TemporaryLedger()
+        let store = try ledger.open()
+        let misplaced = LedgerError.invalidImport("An imported record has a place in the order that is outside the import.")
+        #expect(throws: misplaced) { try store.apply(.importBatch(batch { $0.accounts[1].position = .max })) }
+        #expect(throws: misplaced) { try store.apply(.importBatch(batch { $0.accounts[1].position = 2 })) }
+        #expect(throws: misplaced) { try store.apply(.importBatch(batch { $0.accounts[0].position = -1 })) }
+        #expect(throws: misplaced) { try store.apply(.importBatch(batch { $0.categories[0].position = .max })) }
+        #expect(throws: misplaced) { try store.apply(.importBatch(batch { $0.categories[0].position = 1 })) }
+        #expect(throws: misplaced) { try store.apply(.importBatch(batch { $0.entries[0].sequence = .max })) }
+        #expect(throws: misplaced) { try store.apply(.importBatch(batch { $0.entries[1].sequence = -1 })) }
+        #expect(try store.changeSequence() == 0)
+
+        // As it is, the batch goes in, and new records follow the imported ones.
+        try store.apply(.importBatch(batch()))
+        let purse = try addAccount(store, "Purse", "USD")
+        let food = try addCategory(store, .expense, "Food")
+        let draft = EntryDraft(kind: .expense, day: day("2024-03-01"), accountID: purse, amount: Amount(2), categoryID: food)
+        let added = try #require(try store.apply(.recordEntry(draft)))
+        #expect(store.snapshot.account(purse)?.position == 2)
+        #expect(store.snapshot.categories.first { $0.id == food }?.position == 1)
+        #expect(store.snapshot.entry(added)?.sequence == 2)
+
+        // A file from elsewhere that holds the last place there is: the next record gets an
+        // error, and the ledger goes on.
+        do {
+            let database = try SQLiteDatabase(path: ledger.path)
+            try database.execute(
+                """
+                UPDATE account SET position = 9223372036854775807 WHERE name = 'Purse';
+                UPDATE category SET position = 9223372036854775807 WHERE name = 'Food';
+                UPDATE entry SET seq = 9223372036854775807 WHERE seq = 2;
+                UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'change_seq';
+                """
+            )
+        }
+        try store.refresh()
+        let before = try store.changeSequence()
+        #expect(throws: LedgerError.orderExhausted) { _ = try addAccount(store, "Pouch", "USD") }
+        #expect(throws: LedgerError.orderExhausted) { _ = try addCategory(store, .expense, "Travel") }
+        #expect(throws: LedgerError.orderExhausted) { try store.apply(.recordEntry(draft)) }
+        #expect(try store.changeSequence() == before)
+        #expect(store.snapshot.accounts.count == 3)
+        // Another day has room, and so does an entry that stays on its day.
+        var later = draft
+        later.day = day("2024-03-02")
+        _ = try store.apply(.recordEntry(later))
+        later.day = day("2024-03-01")
+        later.amount = Amount(3)
+        try store.apply(.updateEntry(added, later))
+        #expect(store.snapshot.entry(added)?.postings[0].amount.text == "-3")
     }
 
     /// An account editor opened on a USD account saves a new icon after another connection

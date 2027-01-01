@@ -32,11 +32,24 @@ struct LaunchImport: Identifiable {
 }
 
 /// The app's single source of state: the committed ledger and what the screens are looking at.
+///
+/// The store itself is in `LedgerFile`, off the main actor. Whatever reads or writes the
+/// file is therefore asynchronous here, and ends by publishing the snapshot it came back
+/// with. A screen starts such work from a tap through `start`, which takes one piece of
+/// work at a time.
 @MainActor
 @Observable
 final class AppModel {
-    @ObservationIgnored private let store: LedgerStore
+    @ObservationIgnored private let file: LedgerFile
+    /// The order of the state on screen. A later one replaces it, an earlier one is dropped.
+    @ObservationIgnored private var shownOrder: Int
     private(set) var snapshot: LedgerSnapshot
+    /// True while work that a tap started on the ledger file is under way. The screens take
+    /// no second command then and leave a form that is being saved as it is.
+    private(set) var isWorking = false
+    /// True once that work has gone on for long enough to say so on screen, as it does while
+    /// another connection holds the file.
+    private(set) var isWaiting = false
 
     var tab: AppTab
     var period: Period
@@ -58,13 +71,14 @@ final class AppModel {
     /// True for the throwaway ledgers the launch arguments select.
     let isDemo: Bool
 
-    init(store: LedgerStore, isDemo: Bool) {
-        self.store = store
+    init(file: LedgerFile, state: LedgerState, isDemo: Bool) {
+        self.file = file
         self.isDemo = isDemo
-        snapshot = store.snapshot
+        snapshot = state.snapshot
+        shownOrder = state.order
         today = LedgerDay.today()
         period = .month(containing: LedgerDay.today(), settings: PeriodSettings())
-        tab = store.snapshot.accounts.isEmpty ? .accounts : .transactions
+        tab = state.snapshot.accounts.isEmpty ? .accounts : .transactions
         // A copy left behind when the app closed with the share sheet open.
         removeStagedExports()
     }
@@ -72,22 +86,27 @@ final class AppModel {
     /// Opens the ledger file. `-demo` uses a fictional in-memory ledger, `-ephemeral` an empty
     /// one, and `-scratch <name>` a file in the temporary folder that outlives a relaunch, so
     /// checks and screenshots never touch the real file.
-    static func launch() -> Result<AppModel, LaunchFailure> {
+    ///
+    /// Opening reads the whole ledger and can wait for the file like any other call, so it
+    /// happens off the main actor as well.
+    static func launch() async -> Result<AppModel, LaunchFailure> {
         let arguments = ProcessInfo.processInfo.arguments
+        let file = LedgerFile()
         do {
             if arguments.contains("-demo") || arguments.contains("-ephemeral") {
-                let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
-                if arguments.contains("-demo") {
-                    try DemoLedger.fill(store, today: LedgerDay.today())
-                }
-                let model = AppModel(store: store, isDemo: true)
+                let state = try await file.open(
+                    path: ":memory:", defaultCurrency: "USD",
+                    demoDay: arguments.contains("-demo") ? LedgerDay.today() : nil
+                )
+                let model = AppModel(file: file, state: state, isDemo: true)
                 model.applyLaunchArguments(arguments)
                 return .success(model)
             }
             if let index = arguments.firstIndex(of: "-scratch"), index + 1 < arguments.count {
                 let name = arguments[index + 1].filter { $0.isLetter || $0.isNumber || $0 == "-" }
-                let file = FileManager.default.temporaryDirectory.appendingPathComponent("scratch-\(name).sqlite")
-                let model = AppModel(store: try LedgerStore(path: file.path, defaultCurrency: "USD"), isDemo: true)
+                let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("scratch-\(name).sqlite")
+                let state = try await file.open(path: scratch.path, defaultCurrency: "USD")
+                let model = AppModel(file: file, state: state, isDemo: true)
                 model.applyLaunchArguments(arguments)
                 return .success(model)
             }
@@ -99,21 +118,51 @@ final class AppModel {
                 attributes: [.protectionKey: FileProtectionType.complete]
             )
             let currency = Locale.current.currency?.identifier ?? "USD"
-            let store = try LedgerStore(
+            let state = try await file.open(
                 path: folder.appendingPathComponent("ledger.sqlite").path,
                 defaultCurrency: CurrencyCode.isValid(currency) ? currency : "USD"
             )
-            return .success(AppModel(store: store, isDemo: false))
+            return .success(AppModel(file: file, state: state, isDemo: false))
         } catch {
             return .failure(LaunchFailure(message: AppModel.describe(error)))
         }
     }
 
+    /// How long work on the file goes on before the screens say that they are waiting. A
+    /// save takes a fraction of this, and a notice for that long would only flicker.
+    private static let waitNotice = Duration.milliseconds(400)
+
+    /// Starts work on the ledger file from a tap, unless such work is already under way.
+    ///
+    /// The file is read and written off the main actor, so a tap returns before its command
+    /// does. A second tap on Save in that time would send the command twice, and a key typed
+    /// into the form would change what the screen shows for a command already sent. The
+    /// flag is set here, before the tap returns, and the screens hold their input by it.
+    /// Returns false when the tap was dropped.
+    @discardableResult
+    func start(_ work: @escaping @MainActor () async -> Void) -> Bool {
+        guard !isWorking else { return false }
+        isWorking = true
+        Task {
+            let notice = Task {
+                try? await Task.sleep(for: AppModel.waitNotice)
+                if !Task.isCancelled {
+                    isWaiting = true
+                }
+            }
+            await work()
+            notice.cancel()
+            isWaiting = false
+            isWorking = false
+        }
+        return true
+    }
+
     /// Commits a command and reports a failure through the shared alert.
     @discardableResult
-    func perform(_ command: LedgerCommand) -> Bool {
+    func perform(_ command: LedgerCommand) async -> Bool {
         do {
-            try run(command)
+            try await run(command)
             return true
         } catch {
             errorMessage = AppModel.describe(error)
@@ -123,15 +172,20 @@ final class AppModel {
 
     /// Commits a command, leaving the caller to show a failure.
     @discardableResult
-    func run(_ command: LedgerCommand) throws -> UUID? {
-        let created: UUID?
-        do {
-            created = try store.apply(command)
-        } catch {
-            // A refusal can be the first sign that another writer changed the file: the entry
-            // is gone or was saved again, an account is archived now, a currency changed, or
-            // the ledger was reset. Show what the file holds before the user tries again.
-            catchUpWithFile()
+    func run(_ command: LedgerCommand) async throws -> UUID? {
+        // After a refusal the state is what the file holds now. A refusal can be the first
+        // sign that another writer changed it: the entry is gone or was saved again, an
+        // account is archived now, a currency changed, or the ledger was reset. The screens
+        // show that before the user tries again.
+        let answer = await file.apply(command)
+        adopt(answer.state)
+        switch answer.result {
+        case .success(let created):
+            if case .deleteAllData = command {
+                removeStagedExports()
+            }
+            return created
+        case .failure(let error):
             if case LedgerError.ledgerReplaced = error {
                 // The editor that sent the command closed with its ledger, so the reason is
                 // shown here, over the new one.
@@ -139,11 +193,6 @@ final class AppModel {
             }
             throw error
         }
-        adoptSnapshot()
-        if case .deleteAllData = command {
-            removeStagedExports()
-        }
-        return created
     }
 
     /// Reads the file again when another writer has changed it since the snapshot on screen.
@@ -151,16 +200,14 @@ final class AppModel {
     /// Throws when the file cannot be read, as while another connection holds it locked. The
     /// screens then still show the earlier state, and a caller that is about to vouch for
     /// what they show has nothing to go on.
-    func readFile() throws {
-        guard try !store.isCurrent() else { return }
-        try store.refresh()
-        adoptSnapshot()
+    func readFile() async throws {
+        adopt(try await file.read())
     }
 
     /// Reads the file again where a failed read changes nothing for the caller: it has a
     /// failure of its own to report, or what it did is already done.
-    func catchUpWithFile() {
-        try? readFile()
+    func catchUpWithFile() async {
+        try? await readFile()
     }
 
     /// Reads the file again for a form whose draft the snapshot on screen refused.
@@ -174,9 +221,9 @@ final class AppModel {
     /// A ledger that another writer reset is no later state of the one the draft was made
     /// for. The refresh closes what was open on it, and this reports the reset and throws
     /// `ledgerReplaced` as a refused command does, so the draft is not sent into the new one.
-    func takeInLaterState() throws -> Bool {
+    func takeInLaterState() async throws -> Bool {
         let shown = snapshot
-        catchUpWithFile()
+        await catchUpWithFile()
         guard snapshot.ledgerID == shown.ledgerID else {
             errorMessage = AppModel.describe(LedgerError.ledgerReplaced)
             throw LedgerError.ledgerReplaced
@@ -184,9 +231,12 @@ final class AppModel {
         return snapshot.changeSequence != shown.changeSequence
     }
 
-    private func adoptSnapshot() {
+    /// Publishes a state the file came back with. Nil is a call that read nothing new.
+    private func adopt(_ state: LedgerState?) {
+        guard let state, state.order > shownOrder else { return }
+        shownOrder = state.order
         let previousLedger = snapshot.ledgerID
-        snapshot = store.snapshot
+        snapshot = state.snapshot
         if snapshot.ledgerID != previousLedger {
             leaveReplacedLedger()
         }
@@ -233,22 +283,20 @@ final class AppModel {
 
     /// Writes a copy of the ledger file to a temporary folder for sharing. The copy is the
     /// whole ledger, so call `removeStagedExports()` when the share sheet is done with it.
-    func exportCopy() throws -> URL {
+    func exportCopy() async throws -> URL {
         let folder = AppModel.exportFolder
         removeStagedExports()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent("6Money-\(today.iso).sqlite")
-        do {
-            try store.exportCopy(to: url.path)
-        } catch {
-            // The store hands over no copy of a ledger that replaced the one on screen.
-            removeStagedExports()
-            catchUpWithFile()
-            throw error
-        }
         // The copy is of the file. If another writer added to the ledger since the screens
         // were drawn, they now show what was exported.
-        catchUpWithFile()
+        let answer = await file.exportCopy(to: url.path)
+        adopt(answer.state)
+        if case .failure(let error) = answer.result {
+            // The store hands over no copy of a ledger that replaced the one on screen.
+            removeStagedExports()
+            throw error
+        }
         return url
     }
 

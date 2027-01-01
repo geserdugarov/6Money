@@ -48,11 +48,20 @@ extension ImportBatch {
     ///
     /// The batch is a value with public fields. What the planner works out is checked again
     /// here: every file row carries the day of its own date field and keeps to the cutoff
-    /// day, an applied row and its entry name each other, each account reaches the closing
-    /// balance the receipt records for it, and closing balances come with an opening value
-    /// that, with the entries, makes what they are worth.
+    /// day, an applied row and its entry name each other, the income or expense made from a
+    /// row is worth what that row records, each account reaches the closing balance the
+    /// receipt records for it, and closing balances come with an opening value that, with
+    /// the entries, makes what they are worth.
+    ///
+    /// The records are new, so each starts at its first revision, and the order they bring
+    /// stays within their own number. A later change adds one to a revision, and a new
+    /// account or category takes the position after the last: a batch that set either to the
+    /// largest integer left a record whose changes no longer advanced its revision, and a
+    /// ledger that stopped at the next account.
     public func validate() throws {
         func invalid(_ reason: String) -> LedgerError { .invalidImport(reason) }
+        let unrevised = "An imported record does not start at its first revision."
+        let misplaced = "An imported record has a place in the order that is outside the import."
         guard !accounts.isEmpty else { throw invalid("The file has no accounts or transactions.") }
         guard CurrencyCode.isValid(reportingCurrency) else {
             throw LedgerError.invalidCurrency(reportingCurrency)
@@ -74,6 +83,8 @@ extension ImportBatch {
             guard CurrencyCode.isValid(account.currency) else {
                 throw LedgerError.invalidCurrency(account.currency)
             }
+            guard account.revision == 1 else { throw invalid(unrevised) }
+            guard accounts.indices.contains(account.position) else { throw invalid(misplaced) }
         }
 
         var categoryKinds: [UUID: CategoryKind] = [:]
@@ -85,6 +96,8 @@ extension ImportBatch {
             if category.parentID == nil {
                 topLevelCategories.insert(category.id)
             }
+            guard category.revision == 1 else { throw invalid(unrevised) }
+            guard categories.indices.contains(category.position) else { throw invalid(misplaced) }
         }
         for category in categories {
             guard let parentID = category.parentID else { continue }
@@ -103,6 +116,9 @@ extension ImportBatch {
             guard entriesByID.updateValue(entry, forKey: entry.id) == nil else {
                 throw invalid("An entry appears twice.")
             }
+            guard entry.revision == 1 else { throw invalid(unrevised) }
+            // The place within its day. The next entry of that day takes the one after it.
+            guard entries.indices.contains(entry.sequence) else { throw invalid(misplaced) }
             guard entry.postings.count == (entry.kind == .transfer ? 2 : 1) else {
                 throw invalid("An entry has the wrong number of postings.")
             }
@@ -246,6 +262,31 @@ extension ImportBatch {
         for entry in entries where entry.receiptID != nil || entry.sourceOrdinal != nil {
             guard linkedEntries.contains(entry.id) else {
                 throw invalid("An entry names a file row that is not its own.")
+            }
+        }
+
+        // The total below cannot tell which row a value belongs to. Two expenses of 10 and
+        // 30 with their values exchanged add up as before, and the first day then reports
+        // 30. So each income and expense made from a file row is valued here on its own,
+        // the way the import values a row: the category-side amount where the file records
+        // it in the default currency, else the account-side amount where the account is in
+        // that currency, else the category-side amount at the batch's rate for its currency.
+        for entry in entries where linkedEntries.contains(entry.id) {
+            guard entry.kind == .income || entry.kind == .expense else { continue }
+            let sent = entry.postings[0].amount.magnitude
+            let currency = accountCurrencies[entry.accountID]
+            let worth: Amount?
+            if let recorded = entry.categoryAmount, recorded.currency == reportingCurrency {
+                worth = recorded.amount
+            } else if currency == reportingCurrency {
+                worth = sent
+            } else if let recorded = entry.categoryAmount {
+                worth = rateValues[recorded.currency].map(recorded.amount.multiplied(by:))
+            } else {
+                worth = currency.flatMap { rateValues[$0] }.map(sent.multiplied(by:))
+            }
+            guard let worth, entry.reportingAmount == (entry.kind == .income ? worth : worth.negated) else {
+                throw invalid("An income or expense from the file is not valued at the amount the file records or at the import's rate.")
             }
         }
 

@@ -82,8 +82,12 @@ public struct ResolvedEntry: Sendable, Equatable {
 public enum ReplacedQuote: Sendable, Equatable {
     /// The quote in the store's published snapshot, which is what the caller last saw.
     case published
-    /// The quote the rate's editor was filled in from, or nil when none was in effect.
-    case quote(Rate?)
+    /// The quote the rate's editor was filled in from, or nil when none was in effect, and
+    /// the default currency that editor read it in. The rate it sends is a number of units
+    /// of that currency. Under another default currency the same number is another rate, so
+    /// the command is refused with `currencyChanged`, also when neither currency has a quote
+    /// to tell the two apart by.
+    case quote(Rate?, in: String)
 }
 
 /// Every change to a ledger. The store commits each one in a single transaction.
@@ -93,7 +97,8 @@ public enum ReplacedQuote: Sendable, Equatable {
 /// is the revision in the store's published snapshot, which is what the caller last saw. A
 /// record saved again since then is left as it is and the command fails, with
 /// `accountChanged`, `categoryChanged` or `entryChanged`. A rate names the quote it takes
-/// over from in the same way, and fails with `rateChanged`.
+/// over from in the same way, and fails with `rateChanged`. The default currency names the
+/// one it replaces, and fails with `reportingCurrencyChanged`.
 public enum LedgerCommand: Sendable {
     case createAccount(AccountDraft)
     /// Replaces an account's name, currency, icon and color with a draft. A draft that changes
@@ -120,7 +125,12 @@ public enum LedgerCommand: Sendable {
     /// another writer has saved a different one since, the command is refused: it would put
     /// the earlier rate back over the newer one.
     case setRate(currency: String, day: LedgerDay, value: Amount, replacing: ReplacedQuote = .published)
-    case setReportingCurrency(String)
+    /// Changes the default currency, which a ledger allows while it has no movements.
+    /// `replacing` is the currency its editor opened on. Left out, it is the one in the
+    /// store's published snapshot. When another writer has changed the currency since, the
+    /// command is refused: a field saved as it opened would put the earlier currency back,
+    /// and the quotes entered in it with it.
+    case setReportingCurrency(String, replacing: String? = nil)
     case importBatch(ImportBatch)
     case deleteAllData
 }
@@ -159,6 +169,11 @@ public enum LedgerError: Error, Equatable, Sendable {
     /// The quote in effect was saved again after the rate that would take over from it was
     /// started.
     case rateChanged
+    /// The default currency was changed after the editor that would replace it was opened.
+    case reportingCurrencyChanged
+    /// The ledger holds an account, category or entry in the last place an order has, so
+    /// a new one cannot be put after it. No ledger made by the app or an import gets there.
+    case orderExhausted
     /// An archived account cannot be starred or take new postings. Its entries stay editable.
     case accountArchived
     case ledgerNotEmpty
@@ -199,6 +214,8 @@ extension LedgerError: LocalizedError {
         case .accountChanged: return "This account was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
         case .categoryChanged: return "This category was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
         case .rateChanged: return "This rate was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
+        case .orderExhausted: return "The ledger file has a record in the last place its order can hold, so nothing can be added after it."
+        case .reportingCurrencyChanged: return "The default currency was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
         case .accountArchived: return "Restore the archived account first."
         case .ledgerNotEmpty: return "This needs an empty ledger. Delete the data first."
         case .nothingToAdjust: return "The balance already matches."

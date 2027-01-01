@@ -537,6 +537,102 @@ private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
         #expect(try form.draft(in: snapshot).counterAmount == nil)
     }
 
+    /// A 100 USD transfer between two dollar accounts was opened and 250 typed over it. The
+    /// received amount is out of sight there and kept the 100. With the source moved to a
+    /// euro account the second field came back holding 100 USD, and Save took it.
+    @Test func receivedAmountFollowsTheSingleAmountOfATransfer() throws {
+        let dollars = Account(id: UUID(), name: "Dollars", currency: "USD", icon: "bag", color: "green", position: 0)
+        let spare = Account(id: UUID(), name: "Spare dollars", currency: "USD", icon: "bag", color: "blue", position: 1)
+        let third = Account(id: UUID(), name: "Third dollars", currency: "USD", icon: "bag", color: "teal", position: 2)
+        let euros = Account(id: UUID(), name: "Euros", currency: "EUR", icon: "bag", color: "red", position: 3)
+        func transfer(_ sent: String, _ received: String, to account: Account, _ sequence: Int) -> Entry {
+            Entry(
+                id: UUID(), day: sample.today, sequence: sequence, kind: .transfer,
+                postings: [Posting(accountID: dollars.id, amount: amount("-" + sent)), Posting(accountID: account.id, amount: amount(received))],
+                reportingAmount: .zero
+            )
+        }
+        let stored = transfer("100", "100", to: spare, 1)
+        let split = transfer("10", "9", to: spare, 0)
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [dollars, spare, third, euros], entries: [stored, split]
+        )
+        func keys(_ text: String, into form: inout EntryForm) {
+            form.press(.clear, in: snapshot)
+            for digit in text {
+                form.press(.digit(Int(String(digit))!), in: snapshot)
+            }
+        }
+
+        var form = EntryForm(editing: stored, in: snapshot)
+        #expect(!form.needsCounterAmount(in: snapshot))
+        keys("250", into: &form)
+        #expect(form.amount.value?.text == "250")
+        form.choose(account: euros.id, in: snapshot)
+        // Two fields now: the euros sent are still to be entered, and the dollars received
+        // are the 250 that were typed.
+        #expect(form.needsCounterAmount(in: snapshot))
+        #expect(form.amount.isEmpty)
+        #expect(form.counterAmount.value?.text == "250")
+        #expect(throws: LedgerError.amountNotPositive) { try form.draft(in: snapshot) }
+        keys("230", into: &form)
+        let draft = try form.draft(in: snapshot)
+        #expect(draft.amount.text == "230")
+        #expect(draft.counterAmount?.text == "250")
+        #expect(try snapshot.resolve(draft, replacing: stored).postings.map(\.amount.text) == ["-230", "250"])
+
+        // Emptied, the single amount leaves nothing behind to be received either.
+        var emptied = EntryForm(editing: stored, in: snapshot)
+        emptied.press(.clear, in: snapshot)
+        emptied.choose(account: euros.id, in: snapshot)
+        #expect(emptied.amount.isEmpty)
+        #expect(emptied.counterAmount.isEmpty)
+        #expect(emptied.problem(in: snapshot) != nil)
+
+        // Opened and left as it is, the transfer still holds what it stored on both sides.
+        var untouched = EntryForm(editing: stored, in: snapshot)
+        untouched.choose(account: euros.id, in: snapshot)
+        #expect(untouched.counterAmount.value?.text == "100")
+
+        // A new transfer: the amount was typed before the receiving account was chosen.
+        var new = EntryForm(kind: .transfer, snapshot: snapshot, today: sample.today, accountID: dollars.id)
+        keys("40", into: &new)
+        new.choose(counterAccount: spare.id, in: snapshot)
+        #expect(!new.needsCounterAmount(in: snapshot))
+        new.choose(account: euros.id, in: snapshot)
+        #expect(new.amount.isEmpty)
+        #expect(new.counterAmount.value?.text == "40")
+
+        // A transfer stored with two amounts, 10 sent and 9 received, shows one amount once
+        // it is sent on to a third account. Back between its own accounts, unchanged, it
+        // is the stored transfer again.
+        var moved = EntryForm(editing: split, in: snapshot)
+        #expect(moved.needsCounterAmount(in: snapshot))
+        moved.choose(counterAccount: third.id, in: snapshot)
+        #expect(!moved.needsCounterAmount(in: snapshot))
+        moved.choose(counterAccount: spare.id, in: snapshot)
+        #expect(moved.amount.value?.text == "10")
+        #expect(moved.counterAmount.value?.text == "9")
+        #expect(try snapshot.resolve(try moved.draft(in: snapshot), replacing: split).postings == split.postings)
+        // The one amount shown beside the third account is 10. A source in another currency
+        // leaves that 10 to be received, not the 9 that is out of sight.
+        moved.choose(counterAccount: third.id, in: snapshot)
+        moved.choose(account: euros.id, in: snapshot)
+        #expect(moved.counterAmount.value?.text == "10")
+        // An amount typed beside the third account replaces both, here as well.
+        var retyped = EntryForm(editing: split, in: snapshot)
+        retyped.choose(counterAccount: third.id, in: snapshot)
+        keys("25", into: &retyped)
+        retyped.choose(counterAccount: spare.id, in: snapshot)
+        #expect(retyped.amount.value?.text == "25")
+        #expect(retyped.counterAmount.value?.text == "25")
+
+        // Between two currencies each field keeps its own amount, as before.
+        var apart = EntryForm(kind: .transfer, snapshot: snapshot, today: sample.today, accountID: euros.id, counterAccountID: dollars.id)
+        keys("7", into: &apart)
+        #expect(apart.counterAmount.isEmpty)
+    }
+
     @Test func reversingASameCurrencyTransferKeepsItsAmount() throws {
         let jars = Jars()
         let snapshot = jars.snapshot
@@ -1085,6 +1181,63 @@ private struct Wallets {
         same.text = "90,5"
         same.setDay(day("2024-03-01"), in: snapshot)
         #expect(same.target == amount("90.5"))
+    }
+
+    /// 500 is typed for a dollar account, and another writer makes the account yen. The store
+    /// refuses the balance while it has not read that change. Once the app had read it, for
+    /// a command that failed or was about something else, the 500 went out as 500 yen.
+    @Test func typedBalanceDoesNotFollowItsAccountIntoAnotherCurrency() {
+        let (snapshot, accountID) = ledger()
+        func moved(to currency: String, _ change: Int) -> LedgerSnapshot {
+            LedgerSnapshot(
+                ledgerID: snapshot.ledgerID, reportingCurrency: "USD",
+                accounts: snapshot.accounts.map { account in
+                    var account = account
+                    account.currency = currency
+                    return account
+                },
+                categories: snapshot.categories, entries: snapshot.entries,
+                changeSequence: snapshot.changeSequence + change
+            )
+        }
+        // `#expect` cannot call a mutating method, so the answer is taken first.
+        var emptied: Bool
+        var form = BalanceForm(accountID: accountID, day: day("2024-03-02"), snapshot: snapshot)
+        form.text = "500"
+        // A later state of the same account in the same currency leaves the typed balance.
+        emptied = form.follow(moved(to: "USD", 1))
+        #expect(!emptied)
+        #expect(form.target == amount("500"))
+
+        // In yen the 500 is no statement about the account any more.
+        emptied = form.follow(moved(to: "JPY", 2))
+        #expect(emptied)
+        #expect(form.text == "")
+        #expect(form.target == nil)
+        #expect(form.isEdited, "The empty field is no balance to confirm either")
+        // It is said once. A balance typed now is typed in yen and stays.
+        emptied = form.follow(moved(to: "JPY", 3))
+        #expect(!emptied)
+        form.text = "70000"
+        emptied = form.follow(moved(to: "JPY", 4))
+        #expect(!emptied)
+        #expect(form.target == amount("70000"))
+        // A change of day reads the same ledger and takes nothing away.
+        form.setDay(day("2024-03-04"), in: moved(to: "JPY", 4))
+        #expect(form.target == amount("70000"))
+
+        // A field nobody typed into follows the ledger, whatever the currency, and says nothing.
+        var untouched = BalanceForm(accountID: accountID, day: day("2024-03-02"), snapshot: snapshot)
+        emptied = untouched.follow(moved(to: "JPY", 2))
+        #expect(!emptied)
+        #expect(!untouched.isEdited)
+        #expect(untouched.text == "100,5")
+        // A field that was emptied by hand has nothing to lose.
+        var cleared = BalanceForm(accountID: accountID, day: day("2024-03-02"), snapshot: snapshot)
+        cleared.text = ""
+        emptied = cleared.follow(moved(to: "JPY", 2))
+        #expect(!emptied)
+        #expect(cleared.text == "")
     }
 
     /// The sheet opens at 100,5. Another writer records an expense of 20, and Save is tapped

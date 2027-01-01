@@ -96,10 +96,13 @@ struct TransactionsView: View {
                             Button(role: .destructive) {
                                 // The row's own revision: an entry that another writer
                                 // changed since it was listed stays, and is shown.
-                                model.perform(.deleteEntry(row.id, revision: row.revision))
+                                model.start {
+                                    await model.perform(.deleteEntry(row.id, revision: row.revision))
+                                }
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
+                            .disabled(model.isWorking)
                         }
                     }
                 }

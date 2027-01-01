@@ -5,14 +5,22 @@ import SQLite3
 import UIKit
 import XCTest
 
-/// Holds a ledger file locked against every other connection, as a writer does for the
-/// length of a commit. Reads by the app wait for it and then fail.
-private final class ExclusiveLock {
+/// Holds a ledger file locked, as a writer does.
+private final class FileLock {
+    enum Kind: String {
+        /// Against every other connection, as for the length of a commit. Reads by the app
+        /// wait for it and then fail.
+        case exclusive = "EXCLUSIVE"
+        /// Against other writers, as while a change is being prepared. Commands from the
+        /// app wait for it and then fail, and its reads go through.
+        case write = "IMMEDIATE"
+    }
+
     private var handle: OpaquePointer?
 
-    init(path: String) throws {
+    init(path: String, _ kind: Kind = .exclusive) throws {
         guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-              sqlite3_exec(handle, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK else {
+              sqlite3_exec(handle, "BEGIN \(kind.rawValue)", nil, nil, nil) == SQLITE_OK else {
             sqlite3_close_v2(handle)
             handle = nil
             throw CocoaError(.fileLocking)
@@ -288,6 +296,10 @@ final class OtherWriterTests: XCTestCase {
     /// The Balance sheet opens at 0 USD. Another connection makes the balance 7 and then
     /// holds the file locked. Save, with the field as it opened, could not read the file,
     /// compared the field with the 0 it still had, and said that the balance already matched.
+    ///
+    /// The read waited for the lock on the main actor, and the app stood still for those
+    /// seconds. It now waits off it: the sheet says that it is waiting, and answers while
+    /// it does.
     @MainActor
     func testUnreadableLedgerConfirmsNoBalance() throws {
         let (scratch, other) = try emptyScratch()
@@ -301,16 +313,27 @@ final class OtherWriterTests: XCTestCase {
         XCTAssertEqual(field.value as? String, "0")
 
         try other.apply(.setBalance(accountID: wallet, target: Amount(7), day: LedgerDay.today(), note: ""))
-        let lock = try ExclusiveLock(path: try scratchPath(scratch))
+        let keyboard = app.keyboards.firstMatch
+        assertExists(keyboard, "The field has the keyboard")
+        let lock = try FileLock(path: try scratchPath(scratch))
         app.buttons["Save"].tap()
-        // The app waits for the lock for some seconds before it gives up on the read.
+        // The app waits for the lock for some seconds before it gives up on the read. It
+        // says so well before the wait is over, which a blocked main thread could not.
+        let waiting = element(app, labelled: "Waiting for the ledger file")
+        XCTAssertTrue(waiting.waitForExistence(timeout: 3), "The sheet says that it waits for the file")
+        XCTAssertEqual(field.value as? String, "0", "The sheet answers while the read waits")
+        // Nothing can be typed behind a balance that is already with the ledger.
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 2), "The keyboard is away while the sheet waits")
+        keepScreenshot(of: app, named: "balance-waiting-for-the-ledger-file")
         XCTAssertTrue(
             app.staticTexts["The ledger could not be read, so this balance was not checked against it. Try again."]
                 .waitForExistence(timeout: 30),
             "The sheet says that it could not check the balance"
         )
         XCTAssertFalse(app.staticTexts["The balance already matches."].exists, "Nothing is confirmed unread")
+        XCTAssertFalse(waiting.exists, "The wait is over")
         XCTAssertEqual(field.value as? String, "0", "The field is as it was")
+        assertExists(keyboard, "The sheet stays open and takes the keyboard back")
         keepScreenshot(of: app, named: "balance-ledger-unreadable")
 
         // Once the file can be read again, the same Save shows what it holds.
@@ -323,6 +346,53 @@ final class OtherWriterTests: XCTestCase {
         XCTAssertEqual(field.value as? String, "7")
         try other.refresh()
         XCTAssertEqual(other.snapshot.entries.count, 1, "No correction was posted")
+    }
+
+    /// 500 is typed as the balance of a dollar account. Another connection makes the account
+    /// yen and is still writing when Save is tapped, so the command fails and the app reads
+    /// the file. The store then knew the yen, and the next Save sent the 500 as yen.
+    @MainActor
+    func testTypedBalanceDoesNotFollowItsAccountIntoAnotherCurrency() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, _) = try walletAndFood(in: other)
+        // A yen rate makes sure a missing rate is not what stops a save below.
+        try other.apply(.setRate(currency: "JPY", day: LedgerDay.today(), value: try amount("0.007")))
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts"])
+        button(app, "BEGINSWITH", "Wallet, 0").tap()
+        app.buttons["account-action-Balance"].tap()
+        let field = app.textFields["Actual balance"]
+        assertExists(field, "The Balance sheet opens")
+        field.typeText(XCUIKeyboardKey.delete.rawValue + "500")
+        XCTAssertEqual(field.value as? String, "500")
+        assertExists(app.staticTexts["$"], "The balance is typed in dollars")
+
+        try other.apply(.updateAccount(
+            wallet, AccountDraft(name: "Wallet", currency: "JPY", icon: "banknote", color: "green")
+        ))
+        let lock = try FileLock(path: try scratchPath(scratch), .write)
+        app.buttons["Save"].tap()
+        // The command waits for the other writer and fails. The app then reads the file.
+        let emptied = app.staticTexts["A currency changed while you were editing. Check the currencies and enter the amount again."]
+        XCTAssertTrue(emptied.waitForExistence(timeout: 30), "The sheet says why the balance is gone")
+        XCTAssertEqual(field.value as? String, "Actual balance", "The field is empty and shows its placeholder")
+        assertExists(app.staticTexts["¥"], "The account reads in yen now")
+        keepScreenshot(of: app, named: "balance-account-currency-changed")
+
+        lock.release()
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["Enter a number, such as 1250,50."], "There is no balance to save")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.account(wallet)?.currency, "JPY")
+        XCTAssertEqual(other.snapshot.balance(of: wallet), .zero, "The dollars were not saved as yen")
+        XCTAssertTrue(other.snapshot.entries.isEmpty)
+
+        // Typed again beside the yen sign, the balance is saved in yen.
+        field.typeText("70000")
+        app.buttons["Save"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5), "The sheet closes")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.balance(of: wallet), Amount(70000))
     }
 
     /// A 5 EUR expense has no rate to be valued at, and Save says so. Another connection
@@ -423,6 +493,83 @@ final class OtherWriterTests: XCTestCase {
         )
         try other.refresh()
         XCTAssertEqual(other.snapshot.rate(for: "EUR", on: today), try amount("2.5"))
+    }
+
+    /// Settings shows USD as the default currency of a ledger with no movements. Another
+    /// connection makes it JPY, and Save, with the field as it opened, put USD back.
+    @MainActor
+    func testCurrencyFieldDoesNotPutBackAnEarlierCurrency() throws {
+        let (scratch, other) = try emptyScratch()
+        XCTAssertEqual(other.snapshot.reportingCurrency, "USD")
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts", "-show", "settings"])
+        let row = button(app, "BEGINSWITH", "Default currency")
+        assertExists(row, "Settings opens")
+        row.tap()
+        let field = app.textFields.firstMatch
+        assertExists(field, "The currency field opens")
+        XCTAssertEqual(field.value as? String, "USD")
+
+        try other.apply(.setReportingCurrency("JPY"))
+        app.buttons["Save"].tap()
+        // The whole sentence is longer than a query by identifier may be.
+        let refusal = text(app, startingWith: "The default currency was changed somewhere else")
+        assertExists(refusal, "The form says why nothing was saved")
+        XCTAssertTrue(refusal.label.hasSuffix("Check it as it is now and make your change again."), refusal.label)
+        XCTAssertEqual(field.value as? String, "JPY", "The field shows the currency the ledger has now")
+        keepScreenshot(of: app, named: "default-currency-changed-elsewhere")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.reportingCurrency, "JPY", "The newer currency stands")
+
+        // A currency entered over the one now shown is saved.
+        field.tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3) + "EUR")
+        app.buttons["Save"].tap()
+        assertExists(button(app, "BEGINSWITH", "Default currency, EUR"), "Settings shows the saved currency")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.reportingCurrency, "EUR")
+    }
+
+    /// A transfer ran from an archived account to an active one, both named Pocket in USD.
+    /// Both cards of its editor read `Pocket`, and choosing the active one as the source
+    /// reversed the transfer with nothing on screen changing.
+    @MainActor
+    func testArchivedAccountIsToldApartFromItsActiveNamesake() throws {
+        let (scratch, other) = try emptyScratch()
+        var pockets: [UUID] = []
+        for _ in 0..<2 {
+            pockets.append(try XCTUnwrap(try other.apply(.createAccount(
+                AccountDraft(name: "Pocket", currency: "USD", icon: "banknote", color: "green")
+            ))))
+        }
+        let transfer = try XCTUnwrap(try other.apply(.recordEntry(EntryDraft(
+            kind: .transfer, day: LedgerDay.today(), accountID: pockets[0], amount: Amount(5), counterAccountID: pockets[1]
+        ))))
+        try other.apply(.setAccountArchived(pockets[0], true))
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        let row = button(app, "BEGINSWITH", "Transfer")
+        assertExists(row, "The transfer is listed")
+        row.tap()
+        let source = button(app, "BEGINSWITH", "Account, ")
+        let target = button(app, "BEGINSWITH", "Receiving account, ")
+        assertExists(source, "The editor opens")
+        XCTAssertEqual(source.label, "Account, Pocket (archived)", "The archived account says what it is")
+        XCTAssertEqual(target.label, "Receiving account, Pocket")
+        keepScreenshot(of: app, named: "transfer-archived-namesake")
+
+        // The menu offers the active account. Choosing it as the source reverses the
+        // transfer, and the cards show that.
+        source.tap()
+        app.buttons["Pocket"].tap()
+        assertExists(app.buttons["Account, Pocket"], "The active account is the source now")
+        XCTAssertEqual(target.label, "Receiving account, Pocket (archived)")
+        keepScreenshot(of: app, named: "transfer-archived-namesake-reversed")
+        app.buttons["Cancel"].tap()
+        try other.refresh()
+        let stored = try XCTUnwrap(other.snapshot.entry(transfer))
+        XCTAssertEqual(stored.postings.map(\.accountID), pockets, "Nothing was saved, and the transfer is as it was")
+        XCTAssertEqual(other.snapshot.accounts.map(\.name), ["Pocket", "Pocket"], "The stored names are as they were")
     }
 
     /// An account was named `All accounts`. The scope menu then listed that title twice, and

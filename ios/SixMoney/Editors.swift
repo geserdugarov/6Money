@@ -110,14 +110,18 @@ struct AccountEditView: View {
                     Section {
                         if !existing.isArchived, !existing.isDefault {
                             Button("Make default account") {
-                                if model.perform(.setDefaultAccount(existing.id)) {
-                                    dismiss()
+                                model.start {
+                                    if await model.perform(.setDefaultAccount(existing.id)) {
+                                        dismiss()
+                                    }
                                 }
                             }
                         }
                         Button(existing.isArchived ? "Restore account" : "Archive account") {
-                            if model.perform(.setAccountArchived(existing.id, !existing.isArchived)) {
-                                dismiss()
+                            model.start {
+                                if await model.perform(.setAccountArchived(existing.id, !existing.isArchived)) {
+                                    dismiss()
+                                }
                             }
                         }
                     } footer: {
@@ -132,7 +136,17 @@ struct AccountEditView: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }
+                    Button("Save") {
+                        // The draft is the fields as they are at the tap.
+                        let draft = AccountDraft(
+                            name: name, currency: currency.trimmingCharacters(in: .whitespaces).uppercased(),
+                            icon: icon, color: color
+                        )
+                        let revision = revision
+                        model.start {
+                            await save(draft, revision: revision)
+                        }
+                    }
                 }
             }
             .onAppear {
@@ -147,6 +161,7 @@ struct AccountEditView: View {
                 }
             }
         }
+        .waitsForLedger()
     }
 
     private func load(_ account: Account) {
@@ -157,15 +172,12 @@ struct AccountEditView: View {
         revision = account.revision
     }
 
-    private func save() {
-        let draft = AccountDraft(
-            name: name, currency: currency.trimmingCharacters(in: .whitespaces).uppercased(), icon: icon, color: color
-        )
+    private func save(_ draft: AccountDraft, revision: Int?) async {
         do {
             if let id = editor.accountID {
-                try model.run(.updateAccount(id, draft, revision: revision))
+                try await model.run(.updateAccount(id, draft, revision: revision))
             } else {
-                try model.run(.createAccount(draft))
+                try await model.run(.createAccount(draft))
             }
             dismiss()
         } catch LedgerError.accountChanged {
@@ -236,8 +248,10 @@ struct CategoryEditView: View {
                     }
                     Section {
                         Button(existing.isArchived ? "Restore category" : "Archive category") {
-                            if model.perform(.setCategoryArchived(existing.id, !existing.isArchived)) {
-                                dismiss()
+                            model.start {
+                                if await model.perform(.setCategoryArchived(existing.id, !existing.isArchived)) {
+                                    dismiss()
+                                }
                             }
                         }
                     } footer: {
@@ -252,7 +266,14 @@ struct CategoryEditView: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save(parentID: parentID) }
+                    Button("Save") {
+                        // The draft is the fields as they are at the tap.
+                        let draft = CategoryDraft(kind: editor.kind, parentID: parentID, name: name, icon: icon, color: color)
+                        let revision = revision
+                        model.start {
+                            await save(draft, revision: revision)
+                        }
+                    }
                 }
             }
             .sheet(item: $child) { editor in
@@ -273,6 +294,7 @@ struct CategoryEditView: View {
                 }
             }
         }
+        .waitsForLedger()
     }
 
     private func title(_ existing: LedgerCore.Category?, _ parent: LedgerCore.Category?) -> String {
@@ -289,13 +311,12 @@ struct CategoryEditView: View {
         revision = category.revision
     }
 
-    private func save(parentID: UUID?) {
-        let draft = CategoryDraft(kind: editor.kind, parentID: parentID, name: name, icon: icon, color: color)
+    private func save(_ draft: CategoryDraft, revision: Int?) async {
         do {
             if let id = editor.categoryID {
-                try model.run(.updateCategory(id, draft, revision: revision))
+                try await model.run(.updateCategory(id, draft, revision: revision))
             } else {
-                try model.run(.createCategory(draft))
+                try await model.run(.createCategory(draft))
             }
             dismiss()
         } catch LedgerError.categoryChanged {

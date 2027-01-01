@@ -620,11 +620,11 @@ private let gap = "\u{00A0}"
         #expect(command.currency == "EUR")
         #expect(command.day == today)
         #expect(command.value == "1.1875")
-        #expect(command.replacing == .quote(earlier))
+        #expect(command.replacing == .quote(earlier, in: "USD"))
         form.text = "1,3"
         command = try sent(form)
         #expect(command.value == "1.3")
-        #expect(command.replacing == .quote(earlier))
+        #expect(command.replacing == .quote(earlier, in: "USD"))
         form.text = "about 1,3"
         #expect(form.command == nil)
 
@@ -633,7 +633,7 @@ private let gap = "\u{00A0}"
         form.reload(from: snapshot([earlier, newer, later]))
         #expect(form.text == "2")
         #expect(form.seen == newer)
-        #expect(try sent(form).replacing == .quote(newer))
+        #expect(try sent(form).replacing == .quote(newer, in: "USD"))
 
         // With no quote in effect the field is empty, and the first rate says that it saw none.
         var first = RateForm(currency: "EUR", day: today, snapshot: snapshot([later]))
@@ -641,7 +641,108 @@ private let gap = "\u{00A0}"
         #expect(first.seen == nil)
         #expect(first.command == nil)
         first.text = "1,25"
-        #expect(try sent(first).replacing == .quote(nil))
+        #expect(try sent(first).replacing == .quote(nil, in: "USD"))
+
+        // The number in the field is dollars for a euro, and Save says so. With no quote
+        // under either currency, nothing else would tell 1,25 $ from 1,25 ¥.
+        #expect(first.reportingCurrency == "USD")
+        let yen = LedgerSnapshot(ledgerID: ledgerID, reportingCurrency: "JPY", accounts: [sample.envelope, sample.pocket])
+        #expect(try sent(first).replacing == .quote(nil, in: "USD"))
+        // After a refusal the form starts again under the currency the ledger has by now.
+        first.reload(from: yen)
+        #expect(first.reportingCurrency == "JPY")
+        first.text = "160"
+        #expect(try sent(first).replacing == .quote(nil, in: "JPY"))
+    }
+
+    /// The footer said that the rate applies from today. The form keeps the day it opened
+    /// on, so after midnight Save wrote a rate for yesterday under that promise.
+    @Test func rateFormNamesTheDayItsRateTakesEffect() {
+        let opened = day("2026-12-31")
+        let snapshot = LedgerSnapshot(ledgerID: UUID(), reportingCurrency: "USD", accounts: [sample.envelope, sample.pocket])
+        let form = RateForm(currency: "EUR", day: opened, snapshot: snapshot)
+        #expect(form.effectText(today: opened) == "Applies from today.")
+        // Midnight passes with the form open. It still saves a rate for the day it opened on.
+        #expect(form.day == opened)
+        #expect(form.effectText(today: day("2027-01-01")) == "Applies from 31 December 2026, the day this form was opened.")
+        let summer = RateForm(currency: "EUR", day: day("2026-06-30"), snapshot: snapshot)
+        #expect(summer.effectText(today: day("2026-07-01")) == "Applies from 30 June, the day this form was opened.")
+    }
+
+    /// A transfer ran from an archived account to an active one, both named Pocket in USD.
+    /// The archived one was titled on its own, so both cards of the editor read `Pocket`,
+    /// and choosing the active one as the source reversed the transfer with nothing on
+    /// screen changing.
+    @Test func archivedAccountIsToldApartFromAnActiveNamesake() throws {
+        func account(_ name: String, _ currency: String, _ position: Int, archived: Bool = false) -> Account {
+            Account(
+                id: UUID(), name: name, currency: currency, icon: "bag", color: "green", position: position,
+                isArchived: archived
+            )
+        }
+        func transfer(_ from: Account, _ to: Account, _ sequence: Int) -> Entry {
+            Entry(
+                id: UUID(), day: sample.today, sequence: sequence, kind: .transfer,
+                postings: [Posting(accountID: from.id, amount: amount("-5")), Posting(accountID: to.id, amount: amount("5"))],
+                reportingAmount: .zero
+            )
+        }
+        let old = account("Pocket", "USD", 0, archived: true)
+        let pocket = account("Pocket", "USD", 1)
+        let card = account("Card", "USD", 2)
+        let jar = account("Jar", "EUR", 3, archived: true)
+        let secondJar = account("Jar", "EUR", 4, archived: true)
+        let moved = transfer(old, pocket, 1)
+        let shelved = transfer(jar, secondJar, 0)
+        let accounts = [old, pocket, card, jar, secondJar]
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: accounts, entries: [moved, shelved]
+        )
+        // The menus list the active accounts as before.
+        #expect(AccountChoice.active(in: snapshot).map(\.title) == ["Pocket", "Card"])
+
+        var form = EntryForm(editing: moved, in: snapshot)
+        #expect(form.accountTitle(in: snapshot) == "Pocket (archived)")
+        #expect(form.counterAccountTitle(in: snapshot) == "Pocket")
+        // Choosing the receiving account as the source reverses the transfer, and the cards
+        // now say so.
+        form.choose(account: pocket.id, in: snapshot)
+        #expect(form.accountID == pocket.id)
+        #expect(form.counterAccountID == old.id)
+        #expect(form.accountTitle(in: snapshot) == "Pocket")
+        #expect(form.counterAccountTitle(in: snapshot) == "Pocket (archived)")
+        // Sent on to an account that reads like no other, that one keeps its plain name.
+        form.choose(counterAccount: card.id, in: snapshot)
+        #expect(form.counterAccountTitle(in: snapshot) == "Card")
+
+        // The header names an archived account in scope the same way, beside the scope
+        // menu that lists the active one.
+        #expect(AccountChoice.title(of: old.id, in: snapshot) == "Pocket (archived)")
+        #expect(HeaderModel(snapshot: snapshot, scope: .account(old.id)).title == "Pocket (archived)")
+        #expect(HeaderModel(snapshot: snapshot, scope: .account(pocket.id)).title == "Pocket")
+        // An archived account that reads like no active one keeps its name.
+        #expect(AccountChoice.title(of: jar.id, in: snapshot) == "Jar")
+
+        // Two archived accounts in one editor are told apart from each other, as active ones are.
+        let between = EntryForm(editing: shelved, in: snapshot)
+        #expect(between.accountTitle(in: snapshot) == "Jar (EUR) #1")
+        #expect(between.counterAccountTitle(in: snapshot) == "Jar (EUR) #2")
+        let shown = AccountChoice.shown(in: snapshot, holding: [secondJar.id, jar.id])
+        #expect(shown.map(\.title) == ["Pocket", "Card", "Jar (EUR) #1", "Jar (EUR) #2"])
+        #expect(shown.map(\.id) == [pocket.id, card.id, jar.id, secondJar.id])
+
+        // An active account can be named like the marked title. No two titles read the same.
+        let literal = account("Pocket (archived)", "USD", 5)
+        let crowded = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: accounts + [literal], entries: [moved, shelved]
+        )
+        let titles = AccountChoice.shown(in: crowded, holding: [old.id]).map(\.title)
+        #expect(titles == ["Pocket", "Card", "Pocket (archived)", "Pocket (archived) #1"])
+        #expect(Set(titles).count == titles.count)
+
+        // The stored names and the IDs are as they were.
+        #expect(snapshot.accounts.map(\.name) == ["Pocket", "Pocket", "Card", "Jar", "Jar"])
+        #expect(try form.draft(in: snapshot).accountID == pocket.id)
     }
 
     @Test func transactionRowCarriesTheRevisionItShows() throws {

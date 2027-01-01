@@ -246,6 +246,11 @@ public struct EntryForm: Sendable, Equatable {
     public private(set) var counterAccountID: UUID?
     public var amount: Keypad
     /// What a transfer's destination receives, in that account's currency.
+    ///
+    /// It is out of sight while the transfer shows one amount for both sides. A key typed
+    /// into that amount drops what is held here, and a choice of account that brings the
+    /// second field back fills it from the one amount. So the field never shows the amount
+    /// the transfer was opened with beside a new one.
     public var counterAmount: Keypad
     public var note: String
     public var activeField: Field = .amount
@@ -319,6 +324,25 @@ public struct EntryForm: Sendable, Equatable {
         counterAccountID.flatMap(snapshot.account)?.currency
     }
 
+    /// What the card of the entry's own account reads, or nil while none is chosen.
+    ///
+    /// The two cards are titled together, among the accounts the account menu offers. A
+    /// stored entry can be on an archived account, which is in no menu: where it would read
+    /// like an active account, or like the other card, it says that it is archived.
+    public func accountTitle(in snapshot: LedgerSnapshot) -> String? {
+        accountID.flatMap { title(of: $0, in: snapshot) }
+    }
+
+    /// What the card of a transfer's receiving account reads, or nil while none is chosen.
+    public func counterAccountTitle(in snapshot: LedgerSnapshot) -> String? {
+        counterAccountID.flatMap { title(of: $0, in: snapshot) }
+    }
+
+    private func title(of id: UUID, in snapshot: LedgerSnapshot) -> String? {
+        let held = [accountID, counterAccountID].compactMap { $0 }
+        return AccountChoice.shown(in: snapshot, holding: held).first { $0.id == id }?.title
+    }
+
     /// True when the receiving side of a transfer has an amount of its own: the accounts
     /// differ in currency, or the stored transfer being edited credits a different amount than
     /// it debits and still runs between its two accounts. An import can hold such a transfer.
@@ -355,15 +379,55 @@ public struct EntryForm: Sendable, Equatable {
         }
     }
 
+    /// True when a transfer shows one amount for both sides: it runs between two accounts
+    /// that read in one currency, and it is not a stored transfer that keeps two amounts.
+    private func showsOneAmount(in snapshot: LedgerSnapshot) -> Bool {
+        guard kind == .transfer, accountID != counterAccountID,
+              let from = currency(in: snapshot), from == counterCurrency(in: snapshot) else {
+            return false
+        }
+        return !needsCounterAmount(in: snapshot)
+    }
+
+    /// The one amount a transfer shows for both sides, with its currency, or nil while the
+    /// form shows two amounts or is no transfer between two accounts.
+    private func sharedAmount(in snapshot: LedgerSnapshot) -> (amount: Keypad, currency: String)? {
+        guard showsOneAmount(in: snapshot), let currency = amountCurrency, currency == counterCurrency(in: snapshot) else {
+            return nil
+        }
+        return (amount, currency)
+    }
+
+    /// Hands the one amount a transfer showed to its receiving side, after a choice of
+    /// account that gave that side a field of its own in the same currency.
+    ///
+    /// The one amount was what the other account would have received, and the amount held
+    /// out of sight is from before it. Left there, it came back: a 100 USD transfer edited
+    /// to 250 and then sent from a euro account showed 100 USD as received, and saved it.
+    /// `replacing` is false where the choice returns a stored transfer to its own two
+    /// accounts. The amount it stored as received is then still the one to show, unless a
+    /// key has been typed since.
+    private mutating func receive(
+        _ shared: (amount: Keypad, currency: String)?, replacing: Bool, in snapshot: LedgerSnapshot
+    ) {
+        guard let shared, needsCounterAmount(in: snapshot), shared.currency == counterCurrency(in: snapshot),
+              replacing || counterAmount.isEmpty else { return }
+        counterAmount = shared.amount
+        counterAmountCurrency = shared.currency
+    }
+
     /// A new source can reuse the keypad only when it has the currency the amount is in.
     private mutating func setSource(_ id: UUID?, in snapshot: LedgerSnapshot) {
+        let shared = sharedAmount(in: snapshot)
         accountID = id
         let currency = self.currency(in: snapshot)
-        if currency != amountCurrency {
+        let emptied = currency != amountCurrency
+        if emptied {
             amount = Keypad()
             amountCurrency = currency
             activeField = .amount
         }
+        receive(shared, replacing: emptied, in: snapshot)
     }
 
     /// The picker chose a receiving account: the entry becomes a transfer to it. When that
@@ -373,6 +437,9 @@ public struct EntryForm: Sendable, Equatable {
     /// account receives another currency the amount is cleared, so 5 USD is never carried
     /// over as 5 JPY, and the form asks for what the account receives.
     public mutating func choose(counterAccount id: UUID, in snapshot: LedgerSnapshot) {
+        // Only while the source stays: an amount sent from an account is not what that
+        // account receives once it is chosen as the other side.
+        let shared = accountID == id ? nil : sharedAmount(in: snapshot)
         kind = .transfer
         categoryID = nil
         counterAccountID = id
@@ -383,6 +450,7 @@ public struct EntryForm: Sendable, Equatable {
             counterAmountCurrency = currency
         }
         activeField = .amount
+        receive(shared, replacing: false, in: snapshot)
     }
 
     /// The subcategory chips under the chosen category: the subcategories a save would take,
@@ -487,6 +555,11 @@ public struct EntryForm: Sendable, Equatable {
         } else {
             activeField = .amount
             amount.press(key)
+            // One amount moves on both sides, and this key changed it. The received amount
+            // that is held out of sight is from before the key, and goes.
+            if showsOneAmount(in: snapshot) {
+                counterAmount = Keypad()
+            }
         }
     }
 
@@ -574,10 +647,14 @@ public struct BalanceForm: Sendable, Equatable {
     }
     private var editedText: String?
     private var prefilled: String
+    /// The currency the account had when the field was last brought in line with the ledger.
+    /// A typed balance is an amount of it.
+    private var currency: String?
 
     public init(accountID: UUID, day: LedgerDay, snapshot: LedgerSnapshot) {
         self.accountID = accountID
         self.day = day
+        currency = snapshot.account(accountID)?.currency
         prefilled = BalanceForm.fieldText(snapshot.balance(of: accountID, through: day))
     }
 
@@ -589,11 +666,29 @@ public struct BalanceForm: Sendable, Equatable {
     }
 
     /// Takes in a snapshot that replaced the one the field was filled in from. A field the
-    /// user has not edited follows the balance, as it follows the day. A typed one stays.
-    public mutating func follow(_ snapshot: LedgerSnapshot) {
+    /// user has not edited follows the balance, as it follows the day. A typed one stays,
+    /// as long as the account still has the currency it was typed in.
+    ///
+    /// The store refuses a balance for an account whose currency it has not read yet. Once
+    /// the app has read the change, for a command that failed or one that had nothing to do
+    /// with it, nothing stood in the way: 500 typed as dollars was saved as 500 yen. So a
+    /// typed balance is emptied here when its account reads in another currency. Returns
+    /// true when that happened, so the sheet can say why.
+    @discardableResult
+    public mutating func follow(_ snapshot: LedgerSnapshot) -> Bool {
+        var emptied = false
+        let current = snapshot.account(accountID)?.currency
+        if current != currency {
+            currency = current
+            if let typed = editedText, !typed.isEmpty {
+                editedText = ""
+                emptied = true
+            }
+        }
         if editedText == nil {
             prefilled = BalanceForm.fieldText(snapshot.balance(of: accountID, through: day))
         }
+        return emptied
     }
 
     /// True once the user has changed the field, also back to what it started with. Until

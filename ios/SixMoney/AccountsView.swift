@@ -76,9 +76,12 @@ struct AccountsView: View {
                                     }
                                     .buttonStyle(.plain)
                                     Button("Restore") {
-                                        model.perform(.setAccountArchived(row.id, false))
+                                        model.start {
+                                            await model.perform(.setAccountArchived(row.id, false))
+                                        }
                                     }
                                     .buttonStyle(.bordered)
+                                    .disabled(model.isWorking)
                                     .accessibilityLabel("Restore \(row.name)")
                                 }
                             }
@@ -214,7 +217,9 @@ struct AccountActionSheet: View {
                         Text(account.name).font(.title2.weight(.medium)).lineLimit(1)
                         Spacer()
                         Button {
-                            model.perform(.setDefaultAccount(accountID))
+                            model.start {
+                                await model.perform(.setDefaultAccount(accountID))
+                            }
                         } label: {
                             Image(systemName: account.isDefault ? "star.fill" : "star")
                                 .font(.title3)
@@ -268,6 +273,7 @@ struct AccountActionSheet: View {
             }
             .background(Theme.chrome)
             .denseLayoutTextLimit()
+            .waitsForLedger()
             .sheet(item: $entry) { request in
                 EntrySheet(request: request)
             }
@@ -313,12 +319,28 @@ struct BalanceSheet: View {
 
     /// Holds the field and the day together, so the field can follow the day while untouched.
     @State private var form: BalanceForm?
-    @State private var date = Date()
     @State private var problem: String?
     @FocusState private var focused: Bool
 
+    /// The picker shows the form's own day, which is the day Save sends.
+    ///
+    /// The picker once kept a moment in time of its own, and the form took a ledger day from
+    /// it when it changed. A moment falls on another day once the time zone changes, so the
+    /// picker then showed one day while Save still sent the other.
+    private var day: Binding<Date> {
+        Binding(
+            get: { (form?.day ?? model.today).date },
+            set: { value in
+                form?.setDay(LedgerDay(date: value), in: model.snapshot)
+                problem = nil
+            }
+        )
+    }
+
     var body: some View {
         let account = model.snapshot.account(accountID)
+        // Through today. A day the form already holds stays in range when today moves back.
+        let lastDay = max(model.today, form?.day ?? model.today)
         NavigationStack {
             Form {
                 Section {
@@ -329,7 +351,7 @@ struct BalanceSheet: View {
                         Text(CurrencySymbol.symbol(for: account?.currency ?? ""))
                             .foregroundStyle(.secondary)
                     }
-                    DatePicker("As of", selection: $date, in: ...Date(), displayedComponents: .date)
+                    DatePicker("As of", selection: day, in: ...lastDay.date, displayedComponents: .date)
                 } footer: {
                     Text(problem ?? "The difference is saved as a balance adjustment, separate from income and spending.")
                         .foregroundStyle(problem == nil ? Color.secondary : Theme.expense)
@@ -342,62 +364,79 @@ struct BalanceSheet: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }
+                    Button("Save") {
+                        // What is saved is the form as it is at the tap. The keyboard is
+                        // away until the ledger has answered, and comes back if the sheet
+                        // stays open.
+                        guard let form else { return }
+                        if form.isEdited, form.target == nil {
+                            problem = "Enter a number, such as 1250,50."
+                            return
+                        }
+                        model.start {
+                            if await !save(form) {
+                                focused = true
+                            }
+                        }
+                    }
                 }
             }
             .onAppear {
                 // The field starts at the balance through the chosen day, which is the balance
                 // Save compares it with. A later entry is not part of it.
                 if form == nil {
-                    form = BalanceForm(accountID: accountID, day: LedgerDay(date: date), snapshot: model.snapshot)
+                    form = BalanceForm(accountID: accountID, day: model.today, snapshot: model.snapshot)
                 }
                 focused = true
             }
-            .onChange(of: date) { _, value in
-                form?.setDay(LedgerDay(date: value), in: model.snapshot)
-                problem = nil
-            }
             // A field that was not edited shows the ledger's balance, also after the app has
             // taken in what another writer did.
+            // A typed balance is an amount of the currency its account had. When the
+            // account reads in another one, the field is emptied and says why.
             .onChange(of: model.snapshot.changeSequence) {
-                form?.follow(model.snapshot)
+                if form?.follow(model.snapshot) == true {
+                    problem = LedgerError.currencyChanged.errorDescription
+                }
             }
         }
+        .waitsForLedger()
     }
 
-    private func save() {
-        guard let form else { return }
+    /// Returns true when the balance was saved and the sheet is closing.
+    private func save(_ form: BalanceForm) async -> Bool {
         guard form.isEdited else {
             // Nothing was typed, so there is no balance to correct to. The field repeats what
             // the ledger held when the sheet opened. Sent as a target, it would be compared
             // with the balance the file holds now, and an expense another writer recorded
             // since would be undone by an adjustment. The field is brought up to date instead.
             do {
-                try model.readFile()
+                try await model.readFile()
             } catch {
                 // The file could not be read, so the field may be behind it. Saying that the
                 // balance matches would vouch for a balance nobody looked at.
                 problem = "The ledger could not be read, so this balance was not checked against it. Try again."
-                return
+                return false
             }
             self.form?.follow(model.snapshot)
             problem = self.form?.text == form.text
                 ? LedgerError.nothingToAdjust.errorDescription
                 : "The balance changed somewhere else while this was open. It is shown as it is now."
-            return
+            return false
         }
         guard let target = form.target else {
             problem = "Enter a number, such as 1250,50."
-            return
+            return false
         }
         do {
-            try model.run(.setBalance(accountID: accountID, target: target, day: form.day, note: ""))
+            try await model.run(.setBalance(accountID: accountID, target: target, day: form.day, note: ""))
             dismiss()
+            return true
         } catch LedgerError.currencyChanged {
             self.form?.text = ""
             problem = LedgerError.currencyChanged.errorDescription
         } catch {
             problem = AppModel.describe(error)
         }
+        return false
     }
 }

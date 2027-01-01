@@ -755,7 +755,10 @@ func exportData(rows: [String], closings: [String]) -> Data {
 
         // All accounts: the opening value and what the entries add make the cutoff value.
         let unequal = "The opening value and the entries do not make the value of the closing balances."
-        refused(unequal) { $0.entries[income].reportingAmount = amount("25") }
+        // An entry from a file row is held to that row's own value before the total is.
+        refused("An income or expense from the file is not valued at the amount the file records or at the import's rate.") {
+            $0.entries[income].reportingAmount = amount("25")
+        }
         refused(unequal) { $0.reportingOpening?.amount = amount("1") }
         refused(unequal) { $0.reportingOpening?.cutoffValue = amount("20") }
         // And the cutoff value is the closing balances at the batch's own rates.
@@ -905,6 +908,80 @@ func exportData(rows: [String], closings: [String]) -> Data {
         draft.counterAmount = amount("3")
         try store.apply(.updateEntry(transfer.id, draft))
         #expect(store.snapshot.entry(transfer.id)?.postings.map(\.amount.text) == ["-3", "3"])
+    }
+
+    /// Expenses of 10 and 30 USD on two days had their values exchanged in a planned batch.
+    /// Together they are worth the same, so the total still agreed and the batch was
+    /// committed: March 1 then reported 30 spent and March 2 reported 10.
+    @Test func eachImportedRowIsWorthWhatTheFileRecords() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "01.03.2024,Expense,Stage wallet,Props,10,USD,10,USD,,",
+                "02.03.2024,Expense,Stage wallet,Props,30,USD,30,USD,,",
+                // Paid in euros and recorded in dollars on the category side: 9 USD, not 8 EUR at a rate.
+                "01.03.2024,Expense,Euro purse,Props,8,EUR,9,USD,,",
+                // Euros on both sides: 4 EUR at the import's rate of 1.25.
+                "02.03.2024,Income,Euro purse,Fees,4,EUR,4,EUR,,",
+                // Paid in dollars and recorded in euros: the dollars count.
+                "02.03.2024,Expense,Stage wallet,Props,7,USD,6,EUR,,",
+                "02.03.2024,Expense,Stage wallet,Props,0,USD,0,USD,,",
+            ],
+            closings: ["Stage wallet,60,USD", "Euro purse,20,EUR"]
+        ))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        try batch.validate()
+        func index(_ ordinal: Int) throws -> Int {
+            try #require(batch.entries.firstIndex { $0.sourceOrdinal == ordinal })
+        }
+        #expect(try (0...5).map { batch.entries[try index($0)].reportingAmount.text } == ["-10", "-30", "-9", "5", "-7", "0"])
+
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        let unvalued = "An income or expense from the file is not valued at the amount the file records or at the import's rate."
+        func refused(_ change: (inout ImportBatch) throws -> Void) rethrows {
+            var broken = batch
+            try change(&broken)
+            #expect(throws: LedgerError.invalidImport(unvalued)) { try store.apply(.importBatch(broken)) }
+        }
+        // The two values exchanged: every total is as it was.
+        let (first, second) = (try index(0), try index(1))
+        try refused { broken in
+            broken.entries[first].reportingAmount = batch.entries[second].reportingAmount
+            broken.entries[second].reportingAmount = batch.entries[first].reportingAmount
+            #expect(broken.entries.reduce(Amount.zero) { $0 + $1.reportingAmount } == batch.entries.reduce(Amount.zero) { $0 + $1.reportingAmount })
+        }
+        // Value moved from one row to another in part, or a sign turned on a pair.
+        try refused { broken in
+            broken.entries[first].reportingAmount = amount("-11")
+            broken.entries[second].reportingAmount = amount("-29")
+        }
+        // The euro rows: valued at the account side where the file records dollars, at
+        // another rate, or with the amounts of the two sides exchanged.
+        let (recorded, converted, paid) = (try index(2), try index(3), try index(4))
+        try refused { broken in
+            broken.entries[recorded].reportingAmount = amount("-10")
+            broken.entries[converted].reportingAmount = amount("6")
+        }
+        try refused { broken in
+            broken.entries[paid].reportingAmount = amount("-7.5")
+            broken.entries[second].reportingAmount = amount("-29.5")
+        }
+        // A rate the batch does not bring values nothing.
+        try refused { broken in
+            broken.entries[converted].categoryAmount = Money(amount: amount("4"), currency: "SEK")
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+
+        // As planned, the batch goes in, and each day reports what was spent on it.
+        try store.apply(.importBatch(batch))
+        func spent(on date: String) -> [String] {
+            store.snapshot.entries.filter { $0.day == day(date) && $0.kind == .expense }
+                .sorted { $0.sourceOrdinal! < $1.sourceOrdinal! }.map(\.reportingAmount.text)
+        }
+        #expect(spent(on: "2024-03-01") == ["-10", "-9"])
+        #expect(spent(on: "2024-03-02") == ["-30", "-7", "0"])
     }
 
     /// Resetting and importing the same file gives the new entries the IDs of the old ones.

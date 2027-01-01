@@ -217,7 +217,7 @@ public final class LedgerStore {
             let draft = try validated(draft)
             let account = Account(
                 id: UUID(), name: draft.name, currency: draft.currency, icon: draft.icon,
-                color: draft.color, position: (snapshot.accounts.map(\.position).max() ?? -1) + 1,
+                color: draft.color, position: try LedgerStore.place(after: snapshot.accounts.map(\.position).max()),
                 isDefault: snapshot.defaultAccount == nil
             )
             try insert(account, change)
@@ -237,7 +237,7 @@ public final class LedgerStore {
             try database.run(
                 """
                 UPDATE account SET name = ?, currency = ?, icon = ?, color = ?,
-                    revision = revision + 1, change_seq = ? WHERE id = ?
+                    revision = \(LedgerStore.nextRevision), change_seq = ? WHERE id = ?
                 """,
                 [.text(draft.name), .text(draft.currency), .text(draft.icon), .text(draft.color),
                  .integer(change), .text(id.sqlText)]
@@ -248,11 +248,11 @@ public final class LedgerStore {
             guard let account = snapshot.account(id) else { throw LedgerError.unknownAccount }
             guard !account.isArchived else { throw LedgerError.accountArchived }
             try database.run(
-                "UPDATE account SET is_default = 0, revision = revision + 1, change_seq = ? WHERE is_default = 1 AND id <> ?",
+                "UPDATE account SET is_default = 0, revision = \(LedgerStore.nextRevision), change_seq = ? WHERE is_default = 1 AND id <> ?",
                 [.integer(change), .text(id.sqlText)]
             )
             try database.run(
-                "UPDATE account SET is_default = 1, revision = revision + 1, change_seq = ? WHERE is_default = 0 AND id = ?",
+                "UPDATE account SET is_default = 1, revision = \(LedgerStore.nextRevision), change_seq = ? WHERE is_default = 0 AND id = ?",
                 [.integer(change), .text(id.sqlText)]
             )
             return nil
@@ -262,7 +262,7 @@ public final class LedgerStore {
             try database.run(
                 """
                 UPDATE account SET archived = ?, is_default = CASE WHEN ? = 1 THEN 0 ELSE is_default END,
-                    revision = revision + 1, change_seq = ? WHERE id = ?
+                    revision = \(LedgerStore.nextRevision), change_seq = ? WHERE id = ?
                 """,
                 [.flag(archived), .flag(archived), .integer(change), .text(id.sqlText)]
             )
@@ -277,7 +277,7 @@ public final class LedgerStore {
             }
             let category = Category(
                 id: UUID(), kind: draft.kind, parentID: draft.parentID, name: name, icon: draft.icon,
-                color: draft.color, position: (snapshot.categories.map(\.position).max() ?? -1) + 1
+                color: draft.color, position: try LedgerStore.place(after: snapshot.categories.map(\.position).max())
             )
             try insert(category, change)
             return category.id
@@ -291,7 +291,7 @@ public final class LedgerStore {
             try database.run(
                 """
                 UPDATE category SET name = ?, icon = ?, color = ?,
-                    revision = revision + 1, change_seq = ? WHERE id = ?
+                    revision = \(LedgerStore.nextRevision), change_seq = ? WHERE id = ?
                 """,
                 [.text(name), .text(draft.icon), .text(draft.color), .integer(change), .text(id.sqlText)]
             )
@@ -300,7 +300,7 @@ public final class LedgerStore {
         case .setCategoryArchived(let id, let archived):
             guard snapshot.category(id) != nil else { throw LedgerError.unknownCategory }
             try database.run(
-                "UPDATE category SET archived = ?, revision = revision + 1, change_seq = ? WHERE id = ?",
+                "UPDATE category SET archived = ?, revision = \(LedgerStore.nextRevision), change_seq = ? WHERE id = ?",
                 [.flag(archived), .integer(change), .text(id.sqlText)]
             )
             return nil
@@ -325,7 +325,7 @@ public final class LedgerStore {
                 """
                 UPDATE entry SET day = ?, seq = ?, kind = ?, category_id = ?, category_amount = ?,
                     category_currency = ?, reporting_amount = ?, note = ?, origin = ?,
-                    revision = revision + 1, change_seq = ? WHERE id = ?
+                    revision = \(LedgerStore.nextRevision), change_seq = ? WHERE id = ?
                 """,
                 [.text(resolved.day.iso), .integer(sequence), .text(resolved.kind.rawValue),
                  .optional(resolved.categoryID?.sqlText), .optional(resolved.categoryAmount?.amount.text),
@@ -352,7 +352,7 @@ public final class LedgerStore {
             )
             // The receipt row records the deletion under this change, beside the tombstone.
             try database.run(
-                "UPDATE receipt_row SET outcome = ?, revision = revision + 1, change_seq = ? WHERE entry_id = ?",
+                "UPDATE receipt_row SET outcome = ?, revision = \(LedgerStore.nextRevision), change_seq = ? WHERE entry_id = ?",
                 [.text(ReceiptRow.Outcome.deleted.rawValue), .integer(change), .text(id.sqlText)]
             )
             return nil
@@ -372,6 +372,13 @@ public final class LedgerStore {
             return try record(draft, on: snapshot, change: change)
 
         case .setRate(let currency, let day, let value, let replacing):
+            // The value was typed as units of the default currency its editor showed. A
+            // refresh for an unrelated command can bring this store up to date with a
+            // change of that currency, and with no quote on either side nothing else tells
+            // the two apart: 1.10 USD per EUR would be saved as 1.10 JPY per EUR.
+            if case .quote(_, let target) = replacing, target != snapshot.reportingCurrency {
+                throw LedgerError.currencyChanged
+            }
             guard CurrencyCode.isValid(currency), currency != snapshot.reportingCurrency else {
                 throw LedgerError.invalidCurrency(currency)
             }
@@ -381,7 +388,7 @@ public final class LedgerStore {
             let seen: Rate?
             switch replacing {
             case .published: seen = self.snapshot.quote(for: currency, on: day)
-            case .quote(let quote): seen = quote
+            case .quote(let quote, _): seen = quote
             }
             guard seen == snapshot.quote(for: currency, on: day) else { throw LedgerError.rateChanged }
             guard value.isPositive else { throw LedgerError.rateNotPositive }
@@ -389,8 +396,14 @@ public final class LedgerStore {
             try insert(Rate(currency: currency, day: day, value: value), target: snapshot.reportingCurrency, change)
             return nil
 
-        case .setReportingCurrency(let currency):
+        case .setReportingCurrency(let currency, let replacing):
             guard CurrencyCode.isValid(currency) else { throw LedgerError.invalidCurrency(currency) }
+            // The field was filled in from one default currency, and saved as it opened it
+            // repeats that one. If another writer has changed the currency since, this
+            // would put the earlier one back, and the quotes entered in it with it, unseen.
+            guard (replacing ?? self.snapshot.reportingCurrency) == snapshot.reportingCurrency else {
+                throw LedgerError.reportingCurrencyChanged
+            }
             guard snapshot.hasNoMovements else { throw LedgerError.ledgerNotEmpty }
             // Rates name their target currency, so quotes entered in the old reporting
             // currency stay stored under it and are not read in the new one.
@@ -571,7 +584,7 @@ public final class LedgerStore {
             )
             try database.run(
                 """
-                UPDATE account SET currency_locked = 1, revision = revision + 1, change_seq = ?
+                UPDATE account SET currency_locked = 1, revision = \(LedgerStore.nextRevision), change_seq = ?
                 WHERE id = ? AND currency_locked = 0
                 """,
                 [.integer(change), .text(posting.accountID.sqlText)]
@@ -585,7 +598,7 @@ public final class LedgerStore {
             """
             INSERT INTO rate (currency, target, day, value, change_seq) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (currency, target, day) DO UPDATE SET
-                value = excluded.value, revision = revision + 1, change_seq = excluded.change_seq
+                value = excluded.value, revision = \(LedgerStore.nextRevision), change_seq = excluded.change_seq
             """,
             [.text(rate.currency), .text(target), .text(rate.day.iso), .text(rate.value.text), .integer(change)]
         )
@@ -596,15 +609,42 @@ public final class LedgerStore {
     private func setReportingCurrency(_ currency: String, _ change: Int) throws {
         try database.run(
             """
-            UPDATE meta SET value = ?, revision = revision + 1, change_seq = ?
+            UPDATE meta SET value = ?, revision = \(LedgerStore.nextRevision), change_seq = ?
             WHERE key = 'reporting_currency' AND value <> ?
             """,
             [.text(currency), .integer(change), .text(currency)]
         )
     }
 
+    /// A row's next revision, as the SQL that sets it.
+    ///
+    /// Every change advances the revision, and a command that names an earlier one is
+    /// refused by it. Past the largest integer SQLite adds in floating point, and the sum
+    /// reads back as the number it started from: the change would be saved under the
+    /// revision it replaced, and a delete that named that revision would remove it unseen.
+    /// A revision that cannot advance gives no value here instead. The column takes none,
+    /// so the statement fails and the command is rolled back.
+    private static let nextRevision =
+        "CASE WHEN typeof(revision) = 'integer' AND revision < \(Int64.max) THEN revision + 1 END"
+
+    /// The place in an order that follows the last one in use: the position of a new
+    /// account or category, or the sequence of a new entry within its day.
+    ///
+    /// An import keeps the places it brings within the number of its records. A file from
+    /// elsewhere can still hold the largest integer, which nothing can follow. The sum is
+    /// checked, so such a file gets an error where an unchecked one stopped the app.
+    private static func place(after last: Int?) throws -> Int {
+        guard let last else { return 0 }
+        let (next, overflow) = last.addingReportingOverflow(1)
+        guard !overflow else { throw LedgerError.orderExhausted }
+        return next
+    }
+
     private func nextSequence(on day: LedgerDay) throws -> Int {
-        try database.scalarInt("SELECT COALESCE(MAX(seq), -1) + 1 FROM entry WHERE day = ?", [.text(day.iso)])
+        let last = try database.query("SELECT MAX(seq) FROM entry WHERE day = ?", [.text(day.iso)]) {
+            $0.optionalInt(0)
+        }
+        return try LedgerStore.place(after: last.first ?? nil)
     }
 
     private func validated(_ draft: AccountDraft, keeping stored: String? = nil) throws -> AccountDraft {

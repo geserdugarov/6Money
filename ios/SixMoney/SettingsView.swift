@@ -36,10 +36,12 @@ struct SettingsView: View {
                         showsImport = true
                     }
                     Button("Export a copy of the ledger") {
-                        do {
-                            shared = SharedFile(url: try model.exportCopy())
-                        } catch {
-                            model.errorMessage = AppModel.describe(error)
+                        model.start {
+                            do {
+                                shared = SharedFile(url: try await model.exportCopy())
+                            } catch {
+                                model.errorMessage = AppModel.describe(error)
+                            }
                         }
                     }
                     Button("Delete all data", role: .destructive) {
@@ -85,12 +87,15 @@ struct SettingsView: View {
                 titleVisibility: .visible
             ) {
                 Button("Delete everything", role: .destructive) {
-                    model.perform(.deleteAllData)
+                    model.start {
+                        await model.perform(.deleteAllData)
+                    }
                 }
             } message: {
                 Text("This cannot be undone. Export a copy first if you might want it back.")
             }
         }
+        .waitsForLedger()
     }
 
     private var version: String {
@@ -128,6 +133,9 @@ struct CurrencySettingView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
+    /// The default currency the field was filled in from. Save names it, so the ledger can
+    /// refuse a field that would put it back over a change made somewhere else.
+    @State private var opened: String?
     @State private var problem: String?
 
     var body: some View {
@@ -154,18 +162,37 @@ struct CurrencySettingView: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") {
-                    do {
-                        try model.run(.setReportingCurrency(code.trimmingCharacters(in: .whitespaces).uppercased()))
-                        dismiss()
-                    } catch {
-                        problem = AppModel.describe(error)
+                    let entered = code.trimmingCharacters(in: .whitespaces).uppercased()
+                    let replaced = opened
+                    model.start {
+                        await save(entered, replacing: replaced)
                     }
                 }
                 .disabled(locked)
             }
         }
         .onAppear {
-            code = model.snapshot.reportingCurrency
+            show(model.snapshot.reportingCurrency)
+        }
+    }
+
+    private func show(_ currency: String) {
+        code = currency
+        opened = currency
+    }
+
+    private func save(_ entered: String, replacing replaced: String?) async {
+        do {
+            try await model.run(.setReportingCurrency(entered, replacing: replaced))
+            dismiss()
+        } catch LedgerError.reportingCurrencyChanged {
+            // Another writer changed the currency while this field was open. The model shows
+            // the ledger as it is by now: the field takes its currency, and the next Save
+            // starts from it.
+            show(model.snapshot.reportingCurrency)
+            problem = LedgerError.reportingCurrencyChanged.errorDescription
+        } catch {
+            problem = AppModel.describe(error)
         }
     }
 }
@@ -237,7 +264,11 @@ struct RateEditView: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        let reporting = model.snapshot.reportingCurrency
+        // The number is an amount of the currency the form was filled in under, which Save
+        // names. The ledger's own can have changed since, and the field is not in that one.
+        let reporting = form?.reportingCurrency ?? model.snapshot.reportingCurrency
+        // The form keeps the day it opened on. After midnight that is no longer today.
+        let effect = form?.effectText(today: model.today) ?? ""
         NavigationStack {
             Form {
                 Section {
@@ -250,7 +281,7 @@ struct RateEditView: View {
                         Text(reporting).foregroundStyle(.secondary)
                     }
                 } footer: {
-                    Text(problem ?? "Applies from today.")
+                    Text(problem ?? effect)
                         .foregroundStyle(problem == nil ? Color.secondary : Theme.expense)
                 }
             }
@@ -261,7 +292,20 @@ struct RateEditView: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }
+                    Button("Save") {
+                        // The command is the field as it is at the tap.
+                        guard let command = form?.command else {
+                            problem = "Enter a number, such as 1,25."
+                            return
+                        }
+                        model.start {
+                            // The keyboard is away until the ledger has answered, and comes
+                            // back if the form stays open.
+                            if await !save(command) {
+                                focused = true
+                            }
+                        }
+                    }
                 }
             }
             .onAppear {
@@ -273,16 +317,15 @@ struct RateEditView: View {
                 focused = true
             }
         }
+        .waitsForLedger()
     }
 
-    private func save() {
-        guard let command = form?.command else {
-            problem = "Enter a number, such as 1,25."
-            return
-        }
+    /// Returns true when the rate was saved and the form is closing.
+    private func save(_ command: LedgerCommand) async -> Bool {
         do {
-            try model.run(command)
+            try await model.run(command)
             dismiss()
+            return true
         } catch LedgerError.currencyChanged {
             // The model shows the ledger as it is by now. The next rate is entered in its
             // default currency, over the quote it holds there.
@@ -297,5 +340,6 @@ struct RateEditView: View {
         } catch {
             problem = AppModel.describe(error)
         }
+        return false
     }
 }

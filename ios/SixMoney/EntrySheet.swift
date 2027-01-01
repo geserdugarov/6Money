@@ -55,6 +55,7 @@ struct EntrySheet: View {
         }
         .background(Theme.background)
         .denseLayoutTextLimit()
+        .waitsForLedger()
         // Any command brings in what other writers changed, also one that has nothing to do
         // with this entry, such as a category added from the picker. An amount typed in a
         // currency its account no longer has is emptied before it can be saved in the new one.
@@ -309,18 +310,22 @@ struct EntryFormView: View {
                 KeypadView(press: { key in
                     problem = nil
                     form.press(key, in: snapshot)
-                }, save: save)
+                }, save: startSave)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
             } else {
-                Button("Save", action: save)
+                Button("Save", action: startSave)
                     .buttonStyle(.borderedProminent)
                     .tint(Theme.action)
                     .padding(.bottom, 16)
             }
         }
         .confirmationDialog("Delete this entry?", isPresented: $confirmsDelete, titleVisibility: .visible) {
-            Button("Delete", role: .destructive, action: delete)
+            Button("Delete", role: .destructive) {
+                model.start {
+                    await delete()
+                }
+            }
         }
     }
 
@@ -344,8 +349,10 @@ struct EntryFormView: View {
     private func accountCard(_ snapshot: LedgerSnapshot) -> some View {
         let account = form.accountID.flatMap(snapshot.account)
         // The card names the account as the menu did, so the choice can be checked after it
-        // is made, also between two accounts of one name and currency.
-        let name = form.accountID.flatMap { AccountChoice.title(of: $0, in: snapshot) }
+        // is made, also between two accounts of one name and currency. An archived account
+        // is in no menu: the form titles it apart from the menu's accounts and from the
+        // account on the other card.
+        let name = form.accountTitle(in: snapshot)
         return Menu {
             ForEach(AccountChoice.active(in: snapshot)) { item in
                 Button {
@@ -380,7 +387,7 @@ struct EntryFormView: View {
             .accessibilityLabel("Category, \(root?.name ?? "none")")
         case .transfer:
             let account = form.counterAccountID.flatMap(snapshot.account)
-            let name = form.counterAccountID.flatMap { AccountChoice.title(of: $0, in: snapshot) }
+            let name = form.counterAccountTitle(in: snapshot)
             Button(action: changeTarget) {
                 card(
                     caption: "To account", name: name ?? "Choose",
@@ -518,13 +525,21 @@ struct EntryFormView: View {
         }
     }
 
-    private func save() {
+    private func startSave() {
+        model.start {
+            await save()
+        }
+    }
+
+    private func save() async {
+        // What is saved is the form as it is at the tap.
+        let sent = form
         do {
-            let draft = try checkedDraft()
-            if let id = form.entryID {
-                try model.run(.updateEntry(id, draft, revision: form.entryRevision))
+            let draft = try await checkedDraft(of: sent)
+            if let id = sent.entryID {
+                try await model.run(.updateEntry(id, draft, revision: sent.entryRevision))
             } else {
-                try model.run(.recordEntry(draft))
+                try await model.run(.recordEntry(draft))
             }
             done()
         } catch LedgerError.currencyChanged {
@@ -549,21 +564,21 @@ struct EntryFormView: View {
     /// it checked the first: an entry saved again since its editor opened is still refused,
     /// and so is an amount whose account or valuation has changed currency. The command
     /// then names the entry's revision as before, for the store to check under its lock.
-    private func checkedDraft() throws -> EntryDraft {
+    private func checkedDraft(of form: EntryForm) async throws -> EntryDraft {
         do {
             return try form.draft(in: model.snapshot)
         } catch {
-            guard try model.takeInLaterState() else { throw error }
+            guard try await model.takeInLaterState() else { throw error }
             return try form.draft(in: model.snapshot)
         }
     }
 
     /// Deletes the entry as the editor shows it. The command names the revision the form was
     /// filled in from, so an entry that another writer changed since is kept and shown.
-    private func delete() {
+    private func delete() async {
         guard let id = form.entryID else { return }
         do {
-            try model.run(.deleteEntry(id, revision: form.entryRevision))
+            try await model.run(.deleteEntry(id, revision: form.entryRevision))
             done()
         } catch let error as LedgerError where error == .entryChanged || error == .unknownEntry {
             showEntryAsItIsNow(after: error)

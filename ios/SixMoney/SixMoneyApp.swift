@@ -4,7 +4,8 @@ import UIKit
 
 @main
 struct SixMoneyApp: App {
-    @State private var launch = AppModel.launch()
+    /// Nil while the ledger file is being opened, which happens off the main actor.
+    @State private var launch: Result<AppModel, LaunchFailure>?
     @Environment(\.scenePhase) private var scenePhase
 
     /// The ledger day can change while the app stays in front: at midnight, and when the clock
@@ -17,6 +18,12 @@ struct SixMoneyApp: App {
     var body: some Scene {
         WindowGroup {
             switch launch {
+            case nil:
+                Theme.background
+                    .ignoresSafeArea()
+                    .task {
+                        launch = await AppModel.launch()
+                    }
             case .success(let model):
                 RootView()
                     .environment(model)

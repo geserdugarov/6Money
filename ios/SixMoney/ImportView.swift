@@ -26,8 +26,11 @@ struct ImportView: View {
     @State private var rates = RateInputs()
     @State private var problem: String?
     @State private var imported: Int?
-    /// The import under way, from planning to the commit. Cancel stops it before it saves.
+    /// The import being prepared. Cancel stops it before it saves.
     @State private var work: Task<Void, Never>?
+    /// True once the prepared records are with the ledger file. They are saved as one, off
+    /// the main actor, and Cancel can no longer keep that from happening, so it waits.
+    @State private var isSaving = false
 
     var body: some View {
         NavigationStack {
@@ -68,6 +71,7 @@ struct ImportView: View {
                         work?.cancel()
                         dismiss()
                     }
+                    .disabled(isSaving)
                 }
             }
             // A swipe would leave the import running behind a closed sheet. Cancel stops it.
@@ -89,6 +93,7 @@ struct ImportView: View {
                 }
             }
         }
+        .showsLedgerWait()
     }
 
     private var reportingCurrency: String {
@@ -270,23 +275,38 @@ struct ImportView: View {
         let delay = model.importDelay
         work = Task {
             let planned = await ImportView.plan(export, options, delay: delay)
-            // Cancel and this commit both run on the main actor. A cancel lands either before
-            // this check, and nothing is saved, or after the commit below has finished.
+            // Cancel and this check both run on the main actor. A cancel lands before the
+            // check, and nothing is saved. After it Cancel is off until the ledger has
+            // answered, so there is no moment at which it is tapped and the import saved.
             guard !Task.isCancelled else { return }
-            isImporting = false
             switch planned {
             case .success(let batch):
-                do {
-                    try model.run(.importBatch(batch))
-                    imported = batch.entries.count
-                    model.period = .allTime
-                    model.tab = .accounts
-                } catch {
-                    problem = AppModel.describe(error)
+                isSaving = true
+                let started = model.start {
+                    await save(batch)
+                    isSaving = false
+                    isImporting = false
+                }
+                if !started {
+                    isSaving = false
+                    isImporting = false
+                    problem = "The ledger is busy with another change. Try again."
                 }
             case .failure(let failure):
+                isImporting = false
                 problem = failure.message
             }
+        }
+    }
+
+    private func save(_ batch: ImportBatch) async {
+        do {
+            try await model.run(.importBatch(batch))
+            imported = batch.entries.count
+            model.period = .allTime
+            model.tab = .accounts
+        } catch {
+            problem = AppModel.describe(error)
         }
     }
 
@@ -314,9 +334,9 @@ struct ImportView: View {
         }.value
     }
 
-    /// Builds the records to save off the main actor. The store then commits them in one
-    /// transaction on the main actor, where it lives. `delay` holds the result back, the way
-    /// a large file would, so a check can cancel while this is still running.
+    /// Builds the records to save off the main actor. The ledger file then commits them in
+    /// one transaction on its own queue. `delay` holds the result back, the way a large
+    /// file would, so a check can cancel while this is still running.
     private nonisolated static func plan(
         _ export: LegacyExport, _ options: ImportOptions, delay: TimeInterval
     ) async -> Result<ImportBatch, LaunchFailure> {

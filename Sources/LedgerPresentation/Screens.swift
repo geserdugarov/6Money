@@ -93,11 +93,48 @@ public struct AccountChoice: Sendable, Equatable, Identifiable {
 
     /// What a screen calls an account where it shows the choice that was made: the title the
     /// menus give it among the active accounts. An archived account is in no menu and keeps
-    /// its plain name, unless that reads like every account together. Nil when the ledger
-    /// has no such account.
+    /// its plain name, unless that reads like every account together or like the title of an
+    /// active account, as in `shown(in:holding:)`. Nil when the ledger has no such account.
     public static func title(of id: UUID, in snapshot: LedgerSnapshot) -> String? {
-        active(in: snapshot).first { $0.id == id }?.title
-            ?? snapshot.account(id).flatMap { choices([$0]).first?.title }
+        shown(in: snapshot, holding: [id]).first { $0.id == id }?.title
+    }
+
+    /// What a screen says of an archived account whose title would read like another one
+    /// beside it.
+    static let archivedMark = "archived"
+
+    /// The accounts a screen shows together: the active ones, titled as every menu lists
+    /// them, and after them the archived accounts among `held`.
+    ///
+    /// An entry keeps the accounts it was booked on, so its editor can hold an archived one
+    /// beside the active accounts of its menu. Titled on its own, an archived `Pocket` read
+    /// like the active `Pocket` a transfer ran to: both cards said `Pocket`, and reversing
+    /// the transfer changed neither. An archived account whose title reads like an active
+    /// one therefore says so, `Pocket (archived)`. Two archived accounts are first told
+    /// apart from each other the way active ones are, by currency and then by number. The
+    /// active titles stay as the menus give them, and so do the stored names and the IDs.
+    public static func shown(in snapshot: LedgerSnapshot, holding held: [UUID]) -> [AccountChoice] {
+        func reads(_ title: String) -> String {
+            title.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var shown = active(in: snapshot)
+        var taken = Set(shown.map { reads($0.title) })
+        let archived = snapshot.accounts.filter { $0.isArchived && held.contains($0.id) }
+        for var choice in choices(archived) {
+            if taken.contains(reads(choice.title)) {
+                let marked = "\(choice.title) (\(archivedMark))"
+                choice.title = marked
+                // An active account can itself be named like that. The next free number then.
+                var number = 0
+                while taken.contains(reads(choice.title)) {
+                    number += 1
+                    choice.title = "\(marked) #\(number)"
+                }
+            }
+            taken.insert(reads(choice.title))
+            shown.append(choice)
+        }
+        return shown
     }
 
     public static func choices(_ accounts: [Account]) -> [AccountChoice] {
