@@ -590,9 +590,16 @@ private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
         form.swapAccounts(in: snapshot)
         #expect(form.amount.value?.text == "9")
         #expect(form.counterAmount.value?.text == "10")
+        // The ledger takes the two amounts the form shows, on the same condition.
+        let reversed = try form.draft(in: snapshot)
+        #expect(try snapshot.resolve(reversed, replacing: stored).postings.map(\.amount.text) == ["-9", "10"])
+        #expect(throws: LedgerError.transferAmountsDiffer) { try snapshot.resolve(reversed) }
         form.choose(account: jars.third.id, in: snapshot)
         #expect(form.accountID == jars.third.id)
         #expect(!form.needsCounterAmount(in: snapshot))
+        let moved = try form.draft(in: snapshot)
+        #expect(moved.counterAmount == nil)
+        #expect(try snapshot.resolve(moved, replacing: stored).postings.map(\.amount.text) == ["-9", "9"])
     }
 
     @Test func pickerChoiceKeepsTransferAccountsDistinct() throws {

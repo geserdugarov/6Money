@@ -77,13 +77,23 @@ public struct ResolvedEntry: Sendable, Equatable {
     public var origin: AdjustmentOrigin?
 }
 
+/// The quote a new rate takes over from: the one in effect for its currency on its day when
+/// the rate was entered.
+public enum ReplacedQuote: Sendable, Equatable {
+    /// The quote in the store's published snapshot, which is what the caller last saw.
+    case published
+    /// The quote the rate's editor was filled in from, or nil when none was in effect.
+    case quote(Rate?)
+}
+
 /// Every change to a ledger. The store commits each one in a single transaction.
 ///
 /// A command that replaces or removes a record takes a `revision`: the revision the record had
 /// when its editor, or the row the command was sent from, was filled in from it. Left out, it
 /// is the revision in the store's published snapshot, which is what the caller last saw. A
 /// record saved again since then is left as it is and the command fails, with
-/// `accountChanged`, `categoryChanged` or `entryChanged`.
+/// `accountChanged`, `categoryChanged` or `entryChanged`. A rate names the quote it takes
+/// over from in the same way, and fails with `rateChanged`.
 public enum LedgerCommand: Sendable {
     case createAccount(AccountDraft)
     /// Replaces an account's name, currency, icon and color with a draft. A draft that changes
@@ -105,7 +115,11 @@ public enum LedgerCommand: Sendable {
     case deleteEntry(UUID, revision: Int? = nil)
     /// Posts the difference between `target` and the account's balance on `day`.
     case setBalance(accountID: UUID, target: Amount, day: LedgerDay, note: String)
-    case setRate(currency: String, day: LedgerDay, value: Amount)
+    /// Saves the quote for a currency that takes effect on `day`. Its editor started from
+    /// the quote in effect that day, and a field saved as it opened repeats that quote. When
+    /// another writer has saved a different one since, the command is refused: it would put
+    /// the earlier rate back over the newer one.
+    case setRate(currency: String, day: LedgerDay, value: Amount, replacing: ReplacedQuote = .published)
     case setReportingCurrency(String)
     case importBatch(ImportBatch)
     case deleteAllData
@@ -127,6 +141,9 @@ public enum LedgerError: Error, Equatable, Sendable {
     case subcategoryNeedsTopLevelParent
     case sameAccountTransfer
     case counterAmountRequired
+    /// A new or changed transfer between two accounts in one currency names two amounts.
+    /// Only a transfer that an import left with two keeps them.
+    case transferAmountsDiffer
     case missingRate(String)
     case rateNotPositive
     case currencyLocked
@@ -139,6 +156,9 @@ public enum LedgerError: Error, Equatable, Sendable {
     case accountChanged
     /// The category was saved again after the draft that would replace it was started.
     case categoryChanged
+    /// The quote in effect was saved again after the rate that would take over from it was
+    /// started.
+    case rateChanged
     /// An archived account cannot be starred or take new postings. Its entries stay editable.
     case accountArchived
     case ledgerNotEmpty
@@ -170,6 +190,7 @@ extension LedgerError: LocalizedError {
         case .subcategoryNeedsTopLevelParent: return "A subcategory can only sit under a top-level category."
         case .sameAccountTransfer: return "Choose two different accounts."
         case .counterAmountRequired: return "Enter the amount the other account receives."
+        case .transferAmountsDiffer: return "A transfer between two accounts in one currency moves one amount. Enter the same amount for both."
         case .missingRate(let code): return "Set an exchange rate for \(code) in Settings first."
         case .rateNotPositive: return "Enter a rate greater than zero."
         case .currencyLocked: return "An account that has held entries keeps its currency."
@@ -177,6 +198,7 @@ extension LedgerError: LocalizedError {
         case .entryChanged: return "This entry was changed somewhere else while it was open here, so nothing was saved or deleted. Check it as it is now and make your change again."
         case .accountChanged: return "This account was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
         case .categoryChanged: return "This category was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
+        case .rateChanged: return "This rate was changed somewhere else while it was open here, so nothing was saved. Check it as it is now and make your change again."
         case .accountArchived: return "Restore the archived account first."
         case .ledgerNotEmpty: return "This needs an empty ledger. Delete the data first."
         case .nothingToAdjust: return "The balance already matches."

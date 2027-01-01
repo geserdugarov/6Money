@@ -47,7 +47,7 @@ public struct HeaderModel: Sendable, Equatable {
         switch scope {
         case .all:
             let holdings = snapshot.holdings(on: today)
-            title = "All accounts"
+            title = AccountChoice.allAccountsTitle
             missingRates = holdings.missingRates
             total = holdings.missingRates.isEmpty
                 ? AmountFormat.string(holdings.total, currency: snapshot.reportingCurrency, fraction: .whole)
@@ -75,8 +75,16 @@ public struct AccountChoice: Sendable, Equatable, Identifiable {
     /// also be created or renamed into one name and one currency. Their place among the
     /// accounts that read the same then follows, in the order of the account list:
     /// `Cash (USD) #1` and `Cash (USD) #2`.
+    ///
+    /// The scope menu lists every account together beside them, as `allAccountsTitle`. An
+    /// account of that name reads like it, so it takes its currency code as well:
+    /// `All accounts (USD)`.
     public var title: String
     public var icon: String
+
+    /// What the scope menu and the header call every account together. No account's title
+    /// reads the same.
+    public static let allAccountsTitle = "All accounts"
 
     /// The active accounts of a ledger, in their order.
     public static func active(in snapshot: LedgerSnapshot) -> [AccountChoice] {
@@ -85,9 +93,11 @@ public struct AccountChoice: Sendable, Equatable, Identifiable {
 
     /// What a screen calls an account where it shows the choice that was made: the title the
     /// menus give it among the active accounts. An archived account is in no menu and keeps
-    /// its plain name. Nil when the ledger has no such account.
+    /// its plain name, unless that reads like every account together. Nil when the ledger
+    /// has no such account.
     public static func title(of id: UUID, in snapshot: LedgerSnapshot) -> String? {
-        active(in: snapshot).first { $0.id == id }?.title ?? snapshot.account(id)?.name
+        active(in: snapshot).first { $0.id == id }?.title
+            ?? snapshot.account(id).flatMap { choices([$0]).first?.title }
     }
 
     public static func choices(_ accounts: [Account]) -> [AccountChoice] {
@@ -102,7 +112,8 @@ public struct AccountChoice: Sendable, Equatable, Identifiable {
                 currency: withCurrency ? account.currency : nil
             )
         }
-        var counts: [Label: Int] = [:]
+        // The aggregate stands among the accounts like one more of them, with no currency.
+        var counts: [Label: Int] = [Label(name: allAccountsTitle, currency: nil): 1]
         for account in accounts {
             counts[label(account, withCurrency: false), default: 0] += 1
             counts[label(account, withCurrency: true), default: 0] += 1
@@ -336,7 +347,14 @@ public struct CategoriesScreen: Sendable, Equatable {
         public var total: String
         /// False when nothing was booked to the category in the period.
         public var hasTotal: Bool
+        /// An archived category stays on the grid while the period holds a total for it.
+        /// It takes no new entry, so its tile starts none.
         public var isArchived: Bool
+
+        /// What VoiceOver reads for the tile. An archived category says so before its total.
+        public var accessibilityLabel: String {
+            isArchived ? "\(name), archived, \(total)" : "\(name), \(total)"
+        }
     }
 
     public struct Segment: Sendable, Equatable, Identifiable {
@@ -504,8 +522,7 @@ public struct RatesScreen: Sendable, Equatable {
                 AmountFormat.string(value, currency: snapshot.reportingCurrency, fraction: .exact)
             }
             return Row(
-                currency: currency, rate: rate.map(text),
-                fieldText: rate?.text.replacingOccurrences(of: ".", with: AmountFormat.decimalSeparator) ?? "",
+                currency: currency, rate: rate.map(text), fieldText: rate.map(RatesScreen.fieldText) ?? "",
                 upcoming: snapshot.upcomingRate(for: currency, after: day).map {
                     "\(text($0.value)) from \(PeriodText.longDay($0.day, currentYear: day.year))"
                 }
@@ -515,5 +532,10 @@ public struct RatesScreen: Sendable, Equatable {
 
     public func row(for currency: String) -> Row? {
         rows.first { $0.currency == currency }
+    }
+
+    /// A quote as an edit field starts with it: its digits with the decimal separator.
+    static func fieldText(_ value: Amount) -> String {
+        value.text.replacingOccurrences(of: ".", with: AmountFormat.decimalSeparator)
     }
 }

@@ -47,9 +47,10 @@ extension ImportBatch {
     /// it cannot leave a ledger that fails to load, or one that contradicts its own receipt.
     ///
     /// The batch is a value with public fields. What the planner works out is checked again
-    /// here: every file row keeps to the cutoff day, an applied row and its entry name each
-    /// other, each account reaches the closing balance the receipt records for it, and the
-    /// opening value plus the entries make the value of those balances.
+    /// here: every file row carries the day of its own date field and keeps to the cutoff
+    /// day, an applied row and its entry name each other, each account reaches the closing
+    /// balance the receipt records for it, and closing balances come with an opening value
+    /// that, with the entries, makes what they are worth.
     public func validate() throws {
         func invalid(_ reason: String) -> LedgerError { .invalidImport(reason) }
         guard !accounts.isEmpty else { throw invalid("The file has no accounts or transactions.") }
@@ -144,6 +145,25 @@ extension ImportBatch {
                     throw invalid("A transfer or adjustment carries a category.")
                 }
             }
+            if entry.kind == .adjustment {
+                // What the ledger holds its own adjustments to. The origin says why one
+                // exists. One that moves nothing could be committed and then never saved
+                // again, not even to change its note.
+                guard entry.origin != nil else {
+                    throw invalid("A balance adjustment does not say where it comes from.")
+                }
+                guard !native.isZero else { throw invalid("A balance adjustment moves nothing.") }
+                // Its value is the movement at a rate, so it points the same way or is zero.
+                let correctDirection = native.isPositive
+                    ? entry.reportingAmount >= .zero : entry.reportingAmount <= .zero
+                guard correctDirection else {
+                    throw invalid("A balance adjustment has a value in the wrong direction.")
+                }
+            } else {
+                guard entry.origin == nil else {
+                    throw invalid("Only a balance adjustment has an origin.")
+                }
+            }
             if entry.kind == .transfer {
                 // Both legs on one account would net to a single posting that no later edit
                 // could save again.
@@ -195,6 +215,12 @@ extension ImportBatch {
 
         var linkedEntries = Set<UUID>()
         for row in rows {
+            // The day is read from the row's date field, which the receipt keeps as the first
+            // of its source fields. A day that was cleared or moved would let a cutoff pass
+            // before a day the file reaches.
+            guard row.day == row.source.first.flatMap(LedgerDay.init(legacyCSV:)) else {
+                throw invalid("A file row does not carry the day of its date field.")
+            }
             // A row set aside for another error still shows that the file reaches its day.
             // With the cutoff before it, the closing balances would be taken for a day the
             // file had already moved past.
@@ -250,18 +276,33 @@ extension ImportBatch {
                 closingValue.map { $0 + closing.balance.multiplied(by: rate) }
             }
         }
-        if let reportingOpening {
-            // The opening value is what the closing balances were worth minus what the
-            // entries contributed, so the recorded balance ends the cutoff day at that worth.
-            guard reportingOpening.amount + contributions == reportingOpening.cutoffValue else {
-                throw invalid("The opening value and the entries do not make the value of the closing balances.")
+        guard let reportingOpening else {
+            // Closing balances state a value to work back from. Without an opening value the
+            // recorded balance would start at zero and end the cutoff day short of them.
+            guard closings.isEmpty else {
+                throw invalid("The closing balances have no opening value in the default currency.")
             }
+            return
+        }
+        // The opening value is what the closing balances were worth minus what the entries
+        // contributed, so the recorded balance ends the cutoff day at that worth.
+        guard reportingOpening.amount + contributions == reportingOpening.cutoffValue else {
+            throw invalid("The opening value and the entries do not make the value of the closing balances.")
+        }
+        switch reportingOpening.method {
+        case .rates:
             // Valued with rates, that worth is the closing balances at the batch's own rates.
-            if !closings.isEmpty, reportingOpening.method == "rates" {
-                guard closingValue == reportingOpening.cutoffValue else {
-                    throw invalid("The closing balances are not worth what the opening value was worked out from.")
-                }
+            // A batch without closing balances states nothing to value, and a worth of zero
+            // for it would be made up.
+            guard !closings.isEmpty else {
+                throw invalid("The opening value is worked out from closing balances, and the import has none.")
             }
+            guard closingValue == reportingOpening.cutoffValue else {
+                throw invalid("The closing balances are not worth what the opening value was worked out from.")
+            }
+        case .total:
+            // A total that was supplied has no rates to be checked against.
+            break
         }
     }
 }

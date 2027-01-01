@@ -283,14 +283,44 @@ func exportData(rows: [String], closings: [String]) -> Data {
         #expect(saved.note == "bank fee")
         #expect(saved.postings.map(\.amount.text) == ["-10", "9"])
 
-        // Both amounts can be set, and a changed amount alone moves the full sum.
+        // Both amounts can be set while the transfer holds two, also the other way round.
         draft.counterAmount = amount("9.5")
         try store.apply(.updateEntry(transfer.id, draft))
         #expect(store.snapshot.balance(of: tin.id).text == "9.5")
+        var reversed = draft
+        (reversed.accountID, reversed.counterAccountID) = (tin.id, wallet.id)
+        (reversed.amount, reversed.counterAmount) = (amount("9.5"), amount("10"))
+        try store.apply(.updateEntry(transfer.id, reversed))
+        #expect(store.snapshot.entry(transfer.id)?.postings.map(\.amount.text) == ["-9.5", "10"])
+        try store.apply(.updateEntry(transfer.id, draft))
+
+        // Nothing else takes two. A new transfer with them, and one sent on to a third
+        // account, would credit more than they debit.
+        let spare = try #require(try store.apply(.createAccount(
+            AccountDraft(name: "Spare", currency: "USD", icon: "bag", color: "red")
+        )))
+        var uneven = draft
+        uneven.counterAmount = amount("50")
+        var elsewhere = uneven
+        elsewhere.counterAccountID = spare
+        let before = try store.changeSequence()
+        #expect(throws: LedgerError.transferAmountsDiffer) { try store.apply(.recordEntry(uneven)) }
+        #expect(throws: LedgerError.transferAmountsDiffer) { try store.apply(.updateEntry(transfer.id, elsewhere)) }
+        #expect(try store.changeSequence() == before)
+        #expect(store.snapshot.holdings(on: day("2024-03-02")).total.text == "49.5")
+
+        // A changed amount alone moves the full sum, and the transfer then has one amount
+        // like any other: it takes no second one again.
         draft.counterAmount = nil
         draft.amount = amount("20")
         try store.apply(.updateEntry(transfer.id, draft))
         #expect(store.snapshot.entry(transfer.id)?.postings.map(\.amount.text) == ["-20", "20"])
+        draft.counterAmount = amount("19")
+        #expect(throws: LedgerError.transferAmountsDiffer) { try store.apply(.updateEntry(transfer.id, draft)) }
+        draft.counterAmount = amount("20")
+        draft.note = "no fee"
+        try store.apply(.updateEntry(transfer.id, draft))
+        #expect(store.snapshot.entry(transfer.id)?.note == "no fee")
     }
 
     @Test func untouchedImportedNoteSurvivesAnAmountEdit() throws {
@@ -661,6 +691,26 @@ func exportData(rows: [String], closings: [String]) -> Data {
         #expect(store.snapshot.acceptsImport)
         #expect(try store.receiptRows(changedAfter: 0).isEmpty)
 
+        // The skipped row keeps its source, which still reads March 3. With the day taken
+        // off the row, the earlier cutoff had nothing left to check and the batch went in.
+        #expect(batch.rows[0].source.first == "03.03.2024")
+        let unsourced = "A file row does not carry the day of its date field."
+        var cleared = moved
+        cleared.rows[0].day = nil
+        var redated = moved
+        redated.rows[0].day = day("2024-03-02")
+        // Nor does an applied row take another day than its source, or one its source lacks.
+        var shifted = batch
+        shifted.rows[1].day = day("2024-03-01")
+        shifted.entries[0].day = day("2024-03-01")
+        var invented = batch
+        invented.rows[2].day = day("2024-03-01")
+        for broken in [cleared, redated, shifted, invented] {
+            #expect(throws: LedgerError.invalidImport(unsourced)) { try store.apply(.importBatch(broken)) }
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+
         // A row with no readable date holds the cutoff to nothing, and the batch as planned
         // goes in.
         try store.apply(.importBatch(batch))
@@ -720,8 +770,23 @@ func exportData(rows: [String], closings: [String]) -> Data {
         // A total that was supplied has no rates to be checked against.
         var supplied = batch
         shifted(&supplied)
-        supplied.reportingOpening?.method = "total"
+        supplied.reportingOpening?.method = .total
         try supplied.validate()
+
+        // Closing balances come with the opening value. Without it the batch was committed,
+        // and the recorded balance ended March 2 at 11 USD beside holdings of 17.50.
+        refused("The closing balances have no opening value in the default currency.") {
+            $0.reportingOpening = nil
+        }
+        // A value said to be of closing balances needs them. The rates were not looked at
+        // when the batch had none.
+        var unlisted = batch
+        unlisted.closings = []
+        #expect(throws: LedgerError.invalidImport("The opening value is worked out from closing balances, and the import has none.")) {
+            try unlisted.validate()
+        }
+        unlisted.reportingOpening = nil
+        try unlisted.validate()
 
         #expect(try store.changeSequence() == 0)
         #expect(store.snapshot.acceptsImport)
@@ -731,6 +796,8 @@ func exportData(rows: [String], closings: [String]) -> Data {
             #expect(store.snapshot.balance(of: closing.accountID, through: batch.cutoffDay) == closing.balance)
         }
         #expect(store.snapshot.holdings(on: batch.cutoffDay).total == amount("17.5"))
+        // The recorded balance ends the cutoff day at what the accounts hold.
+        #expect(store.snapshot.summary(of: .allTime, scope: .all, settings: settings).ending == amount("17.5"))
     }
 
     /// Deleting an imported entry marks the receipt row that names it. A batch whose applied
@@ -758,8 +825,7 @@ func exportData(rows: [String], closings: [String]) -> Data {
         // Another entry of the same batch, once in place of its own and once beside it.
         refused(mismatch) { ($0.rows[0].entryID, $0.rows[3].entryID) = ($0.rows[3].entryID, $0.rows[0].entryID) }
         refused(mismatch) { $0.rows[0].entryID = $0.rows[1].entryID }
-        refused(mismatch) { $0.rows[3].day = day("2024-03-02") }
-        refused(mismatch) { $0.rows[3].day = nil }
+        refused(mismatch) { $0.entries[income].day = day("2024-02-29") }
         refused(mismatch) { $0.rows[3].ordinal = 7 }
         refused(mismatch) { $0.entries[income].sourceOrdinal = 0 }
         refused(mismatch) { $0.entries[income].receiptID = UUID() }

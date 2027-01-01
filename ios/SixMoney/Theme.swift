@@ -105,7 +105,7 @@ struct HeaderBar<Trailing: View>: View {
 
             Spacer(minLength: 4)
             Menu {
-                Button("All accounts") { model.scope = .all }
+                Button(AccountChoice.allAccountsTitle) { model.scope = .all }
                 ForEach(AccountChoice.active(in: model.snapshot)) { account in
                     Button(account.title) { model.scope = .account(account.id) }
                 }

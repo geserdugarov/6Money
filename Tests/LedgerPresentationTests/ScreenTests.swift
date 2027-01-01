@@ -54,7 +54,7 @@ struct Sample {
             openings: [pocket.id: amount("4"), closed.id: amount("99")],
             reportingOpening: ReportingOpening(
                 id: UUID(), currency: "USD", amount: amount("5"), cutoffDay: day("2024-02-29"),
-                cutoffValue: amount("5"), method: "rates"
+                cutoffValue: amount("5"), method: .rates
             ),
             rates: [Rate(currency: "EUR", day: day("2024-02-29"), value: amount("1.25"))]
         )
@@ -527,6 +527,121 @@ private let gap = "\u{00A0}"
             "Card (USD)", "Card (EUR) #1", "Card (EUR) #2", "Jar",
         ])
         #expect(Set(titles).count == titles.count)
+    }
+
+    /// The scope menu lists every account together as `All accounts`, above the accounts.
+    /// An account of that name made a second item that read the same, and the header showed
+    /// one title for both scopes.
+    @Test func accountNamedLikeEveryAccountTogetherIsToldApart() {
+        func account(_ name: String, _ currency: String, _ position: Int, archived: Bool = false) -> Account {
+            Account(
+                id: UUID(), name: name, currency: currency, icon: "bag", color: "green", position: position,
+                isArchived: archived
+            )
+        }
+        #expect(AccountChoice.allAccountsTitle == "All accounts")
+        let accounts = [account("All accounts", "USD", 0), account("Card", "USD", 1)]
+        let snapshot = LedgerSnapshot(ledgerID: UUID(), reportingCurrency: "USD", accounts: accounts)
+        #expect(AccountChoice.active(in: snapshot).map(\.title) == ["All accounts (USD)", "Card"])
+        #expect(HeaderModel(snapshot: snapshot, scope: .all).title == "All accounts")
+        #expect(HeaderModel(snapshot: snapshot, scope: .account(accounts[0].id)).title == "All accounts (USD)")
+        // The stored name is the user's, and the Accounts list shows it as it is.
+        #expect(snapshot.accounts.map(\.name) == ["All accounts", "Card"])
+        #expect(AccountsScreen(snapshot: snapshot).rows.map(\.name) == ["All accounts", "Card"])
+
+        // Padded, twice in one currency, in another one and archived: none reads like the
+        // aggregate, in a menu or in the header.
+        let several = [
+            account(" All accounts ", "USD", 0), account("All accounts", "USD", 1), account("All accounts", "EUR", 2),
+            account("All accounts", "JPY", 3, archived: true), account("all accounts", "USD", 4),
+        ]
+        let crowded = LedgerSnapshot(ledgerID: UUID(), reportingCurrency: "USD", accounts: several)
+        let titles = AccountChoice.active(in: crowded).map(\.title)
+        #expect(titles == [
+            " All accounts  (USD) #1", "All accounts (USD) #2", "All accounts (EUR)", "all accounts",
+        ])
+        #expect(Set(titles).count == titles.count)
+        #expect(AccountChoice.title(of: several[3].id, in: crowded) == "All accounts (JPY)")
+        #expect(HeaderModel(snapshot: crowded, scope: .account(several[3].id)).title == "All accounts (JPY)")
+        for account in several {
+            #expect(AccountChoice.title(of: account.id, in: crowded) != AccountChoice.allAccountsTitle)
+        }
+    }
+
+    /// An archived category stays on the grid while the period holds spending under it. Its
+    /// tile read like any other one, and a tap on it did nothing.
+    @Test func archivedCategoryTileSaysThatItIsArchived() {
+        var shelved = sample.books
+        shelved.isArchived = true
+        var idle = sample.pay
+        idle.kind = .expense
+        idle.isArchived = true
+        let expense = Entry(
+            id: UUID(), day: sample.today, sequence: 0, kind: .expense,
+            postings: [Posting(accountID: sample.envelope.id, amount: amount("-5"))], categoryID: shelved.id,
+            reportingAmount: amount("-5")
+        )
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [sample.envelope],
+            categories: [shelved, sample.travel, idle], entries: [expense]
+        )
+        let screen = CategoriesScreen(snapshot: snapshot, period: .allTime, scope: .all, settings: sample.settings)
+        // The archived category with a total is kept for it, and one without is left out.
+        #expect(screen.tiles.map(\.name) == ["Books", "Travel"])
+        #expect(screen.tiles.map(\.isArchived) == [true, false])
+        #expect(screen.tiles.map(\.hasTotal) == [true, false])
+        #expect(screen.tiles.map(\.accessibilityLabel) == ["Books, archived, 5\(gap)$", "Travel, 0\(gap)$"])
+    }
+
+    /// The rate form opens on the quote in effect on its day, and Save sends that quote
+    /// along with the new rate, so the ledger can tell a rate entered over a stale one.
+    @Test func rateFormNamesTheQuoteItStartedFrom() throws {
+        let today = sample.today
+        let ledgerID = UUID()
+        func snapshot(_ rates: [Rate]) -> LedgerSnapshot {
+            LedgerSnapshot(
+                ledgerID: ledgerID, reportingCurrency: "USD", accounts: [sample.envelope, sample.pocket], rates: rates
+            )
+        }
+        func sent(_ form: RateForm) throws -> (currency: String, day: LedgerDay, value: String, replacing: ReplacedQuote) {
+            guard case .setRate(let currency, let day, let value, let replacing)? = form.command else {
+                throw CancellationError()
+            }
+            return (currency, day, value.text, replacing)
+        }
+        let earlier = Rate(currency: "EUR", day: day("2024-02-29"), value: amount("1.1875"))
+        let later = Rate(currency: "EUR", day: day("2099-03-02"), value: amount("1.2"))
+        var form = RateForm(currency: "EUR", day: today, snapshot: snapshot([earlier, later]))
+        #expect(form.text == "1,1875")
+        #expect(form.seen == earlier)
+
+        // Saved as it opened, the field repeats the quote, and says which one it repeats.
+        var command = try sent(form)
+        #expect(command.currency == "EUR")
+        #expect(command.day == today)
+        #expect(command.value == "1.1875")
+        #expect(command.replacing == .quote(earlier))
+        form.text = "1,3"
+        command = try sent(form)
+        #expect(command.value == "1.3")
+        #expect(command.replacing == .quote(earlier))
+        form.text = "about 1,3"
+        #expect(form.command == nil)
+
+        // After a refusal the field shows the quote another writer saved and starts from it.
+        let newer = Rate(currency: "EUR", day: today, value: amount("2"))
+        form.reload(from: snapshot([earlier, newer, later]))
+        #expect(form.text == "2")
+        #expect(form.seen == newer)
+        #expect(try sent(form).replacing == .quote(newer))
+
+        // With no quote in effect the field is empty, and the first rate says that it saw none.
+        var first = RateForm(currency: "EUR", day: today, snapshot: snapshot([later]))
+        #expect(first.text == "")
+        #expect(first.seen == nil)
+        #expect(first.command == nil)
+        first.text = "1,25"
+        #expect(try sent(first).replacing == .quote(nil))
     }
 
     @Test func transactionRowCarriesTheRevisionItShows() throws {

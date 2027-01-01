@@ -327,10 +327,11 @@ public struct EntryForm: Sendable, Equatable {
             return false
         }
         if from != to { return true }
-        guard let entry = entryID.flatMap(snapshot.entry), entry.kind == .transfer,
-              let received = entry.counterPosting else { return false }
-        let sameAccounts = Set([entry.accountID, received.accountID]) == Set([accountID, counterAccountID])
-        return sameAccounts && received.amount.magnitude != entry.postings[0].amount.magnitude
+        // The ledger takes two amounts within one currency on the same condition.
+        guard let entry = entryID.flatMap(snapshot.entry), let accountID, let counterAccountID else {
+            return false
+        }
+        return entry.keepsTwoAmounts(between: accountID, and: counterAccountID)
     }
 
     /// The picker chose a category: the entry becomes income or an expense in it.

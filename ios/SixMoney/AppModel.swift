@@ -147,10 +147,41 @@ final class AppModel {
     }
 
     /// Reads the file again when another writer has changed it since the snapshot on screen.
-    func catchUpWithFile() {
-        guard (try? store.isCurrent()) != true else { return }
-        try? store.refresh()
+    ///
+    /// Throws when the file cannot be read, as while another connection holds it locked. The
+    /// screens then still show the earlier state, and a caller that is about to vouch for
+    /// what they show has nothing to go on.
+    func readFile() throws {
+        guard try !store.isCurrent() else { return }
+        try store.refresh()
         adoptSnapshot()
+    }
+
+    /// Reads the file again where a failed read changes nothing for the caller: it has a
+    /// failure of its own to report, or what it did is already done.
+    func catchUpWithFile() {
+        try? readFile()
+    }
+
+    /// Reads the file again for a form whose draft the snapshot on screen refused.
+    ///
+    /// A form checks its draft against that snapshot before it sends a command. A refusal
+    /// there never reaches the store, so nothing reads the file, and a rate or a category
+    /// that another writer has supplied since would stay unseen however often Save is
+    /// tapped. Returns true when the screens took in a later state of the same ledger, and
+    /// the draft is worth checking again.
+    ///
+    /// A ledger that another writer reset is no later state of the one the draft was made
+    /// for. The refresh closes what was open on it, and this reports the reset and throws
+    /// `ledgerReplaced` as a refused command does, so the draft is not sent into the new one.
+    func takeInLaterState() throws -> Bool {
+        let shown = snapshot
+        catchUpWithFile()
+        guard snapshot.ledgerID == shown.ledgerID else {
+            errorMessage = AppModel.describe(LedgerError.ledgerReplaced)
+            throw LedgerError.ledgerReplaced
+        }
+        return snapshot.changeSequence != shown.changeSequence
     }
 
     private func adoptSnapshot() {

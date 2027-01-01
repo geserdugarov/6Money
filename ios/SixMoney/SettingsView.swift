@@ -231,7 +231,8 @@ struct RateEditView: View {
     @Environment(\.dismiss) private var dismiss
     var editor: RateEditor
 
-    @State private var text = ""
+    /// Holds the field together with the quote it was filled in from, which Save names.
+    @State private var form: RateForm?
     @State private var problem: String?
     @FocusState private var focused: Bool
 
@@ -242,7 +243,7 @@ struct RateEditView: View {
                 Section {
                     HStack {
                         Text("1 \(editor.currency) =")
-                        TextField("0", text: $text)
+                        TextField("0", text: Binding(get: { form?.text ?? "" }, set: { form?.text = $0 }))
                             .keyboardType(.decimalPad)
                             .multilineTextAlignment(.trailing)
                             .focused($focused)
@@ -264,25 +265,35 @@ struct RateEditView: View {
                 }
             }
             .onAppear {
-                // The quote this form replaces: the one in effect on its day. A later one
-                // stays as it is and is not offered here.
-                text = RatesScreen(snapshot: model.snapshot, day: editor.day).row(for: editor.currency)?.fieldText ?? ""
+                // The quote this form takes over from: the one in effect on its day. A later
+                // one stays as it is and is not offered here.
+                if form == nil {
+                    form = RateForm(currency: editor.currency, day: editor.day, snapshot: model.snapshot)
+                }
                 focused = true
             }
         }
     }
 
     private func save() {
-        guard let value = Amount(typed: text) else {
+        guard let command = form?.command else {
             problem = "Enter a number, such as 1,25."
             return
         }
         do {
-            try model.run(.setRate(currency: editor.currency, day: editor.day, value: value))
+            try model.run(command)
             dismiss()
         } catch LedgerError.currencyChanged {
-            text = ""
+            // The model shows the ledger as it is by now. The next rate is entered in its
+            // default currency, over the quote it holds there.
+            form?.reload(from: model.snapshot)
+            form?.text = ""
             problem = LedgerError.currencyChanged.errorDescription
+        } catch LedgerError.rateChanged {
+            // Another writer saved a rate while this one was open. The field shows theirs,
+            // and the next Save starts from it.
+            form?.reload(from: model.snapshot)
+            problem = LedgerError.rateChanged.errorDescription
         } catch {
             problem = AppModel.describe(error)
         }

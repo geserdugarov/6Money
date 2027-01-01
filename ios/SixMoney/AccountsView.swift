@@ -372,7 +372,14 @@ struct BalanceSheet: View {
             // the ledger held when the sheet opened. Sent as a target, it would be compared
             // with the balance the file holds now, and an expense another writer recorded
             // since would be undone by an adjustment. The field is brought up to date instead.
-            model.catchUpWithFile()
+            do {
+                try model.readFile()
+            } catch {
+                // The file could not be read, so the field may be behind it. Saying that the
+                // balance matches would vouch for a balance nobody looked at.
+                problem = "The ledger could not be read, so this balance was not checked against it. Try again."
+                return
+            }
             self.form?.follow(model.snapshot)
             problem = self.form?.text == form.text
                 ? LedgerError.nothingToAdjust.errorDescription

@@ -371,10 +371,19 @@ public final class LedgerStore {
             )
             return try record(draft, on: snapshot, change: change)
 
-        case .setRate(let currency, let day, let value):
+        case .setRate(let currency, let day, let value, let replacing):
             guard CurrencyCode.isValid(currency), currency != snapshot.reportingCurrency else {
                 throw LedgerError.invalidCurrency(currency)
             }
+            // The rate was entered over the quote in effect on its day, and a field saved as
+            // it opened repeats that quote. If another writer saved a different one since,
+            // this would put the earlier rate back over it, unseen.
+            let seen: Rate?
+            switch replacing {
+            case .published: seen = self.snapshot.quote(for: currency, on: day)
+            case .quote(let quote): seen = quote
+            }
+            guard seen == snapshot.quote(for: currency, on: day) else { throw LedgerError.rateChanged }
             guard value.isPositive else { throw LedgerError.rateNotPositive }
             guard value.isWithinInputBounds else { throw LedgerError.amountOutOfBounds }
             try insert(Rate(currency: currency, day: day, value: value), target: snapshot.reportingCurrency, change)
@@ -469,7 +478,7 @@ public final class LedgerStore {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [.text(opening.id.sqlText), .text(opening.currency), .text(opening.amount.text),
-                 .text(opening.cutoffDay.iso), .text(opening.cutoffValue.text), .text(opening.method),
+                 .text(opening.cutoffDay.iso), .text(opening.cutoffValue.text), .text(opening.method.rawValue),
                  .text(receipt), .integer(change)]
             )
         }
@@ -701,7 +710,7 @@ public final class LedgerStore {
             ReportingOpening(
                 id: try uuid(row.string(0)), currency: row.string(1), amount: try amount(row.string(2)),
                 cutoffDay: try value(LedgerDay(iso: row.string(3))), cutoffValue: try amount(row.string(4)),
-                method: row.string(5)
+                method: try value(ReportingOpening.Method(rawValue: row.string(5)))
             )
         }.first
 

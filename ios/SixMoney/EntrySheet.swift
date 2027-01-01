@@ -519,9 +519,8 @@ struct EntryFormView: View {
     }
 
     private func save() {
-        let snapshot = model.snapshot
         do {
-            let draft = try form.draft(in: snapshot)
+            let draft = try checkedDraft()
             if let id = form.entryID {
                 try model.run(.updateEntry(id, draft, revision: form.entryRevision))
             } else {
@@ -534,8 +533,28 @@ struct EntryFormView: View {
             problem = LedgerError.currencyChanged.errorDescription
         } catch let error as LedgerError where error == .entryChanged || error == .unknownEntry {
             showEntryAsItIsNow(after: error)
+        } catch LedgerError.ledgerReplaced {
+            // The model has closed this sheet with its ledger and says why over the new one.
         } catch {
-            problem = form.problem(in: snapshot) ?? AppModel.describe(error)
+            problem = form.problem(in: model.snapshot) ?? AppModel.describe(error)
+        }
+    }
+
+    /// The draft for Save, as the ledger on screen takes it.
+    ///
+    /// That ledger may be behind the file. When it refuses the draft, for a rate that is
+    /// missing or a category that is archived, another writer may have put that right
+    /// since, and a refusal that stays here never makes the app read the file. So the file
+    /// is read, and a later state gets the draft to check once more. The form checks it as
+    /// it checked the first: an entry saved again since its editor opened is still refused,
+    /// and so is an amount whose account or valuation has changed currency. The command
+    /// then names the entry's revision as before, for the store to check under its lock.
+    private func checkedDraft() throws -> EntryDraft {
+        do {
+            return try form.draft(in: model.snapshot)
+        } catch {
+            guard try model.takeInLaterState() else { throw error }
+            return try form.draft(in: model.snapshot)
         }
     }
 

@@ -343,14 +343,14 @@ public enum ImportPlanner {
         var reportingOpening: ReportingOpening?
         if let closingValue = try cutoffValue(export, options: options) {
             let foreign = Set(export.closings.map(\.currency)).subtracting([options.reportingCurrency]).sorted()
-            var openingKey = [options.reportingCurrency, closingValue.text, "rates"]
+            var openingKey = [options.reportingCurrency, closingValue.text, ReportingOpening.Method.rates.rawValue]
             for currency in foreign {
                 openingKey += [currency, try rate(currency, options).text]
             }
             reportingOpening = ReportingOpening(
                 id: ImportIdentity.recordID(tag: "reporting-opening", fileDigest: digest, key: openingKey),
                 currency: options.reportingCurrency, amount: closingValue - contributions,
-                cutoffDay: options.cutoffDay, cutoffValue: closingValue, method: "rates"
+                cutoffDay: options.cutoffDay, cutoffValue: closingValue, method: .rates
             )
         }
 

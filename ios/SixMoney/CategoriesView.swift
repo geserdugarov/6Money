@@ -110,10 +110,12 @@ struct CategoriesView: View {
         }
     }
 
+    /// A tile starts an entry in its category. An archived category takes none: its tile
+    /// stays for the total the period holds, marked as archived and turned off, so it is
+    /// not taken for a button that does nothing.
     private func tileButton(_ tile: CategoriesScreen.Tile) -> some View {
         let hasTotal = tile.hasTotal
         return Button {
-            guard !tile.isArchived else { return }
             model.entryRequest = EntryRequest(start: .form(EntryForm(
                 kind: kind == .income ? .income : .expense, snapshot: model.snapshot, today: model.today,
                 accountID: model.newEntryAccountID, categoryID: tile.id
@@ -127,6 +129,17 @@ struct CategoriesView: View {
                     .minimumScaleFactor(0.75)
                 IconTile(icon: tile.icon, color: hasTotal ? tile.color : "gray", size: 56)
                     .opacity(hasTotal ? 1 : 0.45)
+                    .overlay(alignment: .bottomTrailing) {
+                        if tile.isArchived {
+                            Image(systemName: "archivebox.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white)
+                                .padding(5)
+                                .background(Color.gray, in: Circle())
+                                .overlay(Circle().stroke(Theme.background, lineWidth: 2))
+                                .offset(x: 6, y: 4)
+                        }
+                    }
                 Text(tile.total)
                     .font(.caption)
                     .foregroundStyle(hasTotal ? Theme.palette(tile.color) : .secondary)
@@ -136,7 +149,9 @@ struct CategoriesView: View {
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(tile.name), \(tile.total)")
+        .disabled(tile.isArchived)
+        .opacity(tile.isArchived ? 0.6 : 1)
+        .accessibilityLabel(tile.accessibilityLabel)
     }
 
     private func ring(_ screen: CategoriesScreen) -> some View {

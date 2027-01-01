@@ -106,12 +106,18 @@ public struct LedgerSnapshot: Sendable {
     /// quote dated later says nothing about that day, so a balance is never valued with it.
     public func rate(for currency: String, on day: LedgerDay? = nil) -> Amount? {
         if currency == reportingCurrency { return .one }
+        return quote(for: currency, on: day)?.value
+    }
+
+    /// The stored quote behind `rate(for:on:)`, with the day it took effect. Nil while none
+    /// is in effect, and for the reporting currency, which has no quote.
+    public func quote(for currency: String, on day: LedgerDay? = nil) -> Rate? {
         var latest: Rate?
         for rate in rates where rate.currency == currency {
             if let day, rate.day > day { break }
             latest = rate
         }
-        return latest?.value
+        return latest
     }
 
     /// The rate a movement on `day` is booked at: the quote in effect that day, or the
@@ -168,6 +174,10 @@ public struct LedgerSnapshot: Sendable {
     /// an entry already on it can stay there. An archived category takes no new entry in the
     /// same way. A balance adjustment keeps the posting the ledger worked out for it: an edit
     /// changes its day and note and nothing else, and no other entry can be turned into one.
+    ///
+    /// A transfer between two accounts in one currency moves one amount. A draft that names
+    /// two is refused, unless it edits a transfer that already holds two and still runs
+    /// between its two accounts, which only an import leaves behind.
     public func resolve(_ draft: EntryDraft, replacing existing: Entry? = nil) throws -> ResolvedEntry {
         guard let account = account(draft.accountID) else { throw LedgerError.unknownAccount }
         if let existing, (existing.kind == .adjustment) != (draft.kind == .adjustment) {
@@ -228,6 +238,15 @@ public struct LedgerSnapshot: Sendable {
             if stored?.postings != postings {
                 guard draft.amount.isPositive else { throw LedgerError.amountNotPositive }
                 guard received.isPositive else { throw LedgerError.counterAmountRequired }
+                // Crediting more than was debited within one currency would add money to the
+                // accounts that no flow records: a transfer contributes nothing to the net
+                // change. The form sends one amount here. A command from anywhere else is
+                // held to the same.
+                if counter.currency == account.currency, received != draft.amount {
+                    guard let stored, stored.keepsTwoAmounts(between: account.id, and: counter.id) else {
+                        throw LedgerError.transferAmountsDiffer
+                    }
+                }
             }
             return ResolvedEntry(
                 kind: .transfer, day: draft.day, postings: postings,

@@ -115,6 +115,51 @@ final class FirstFailure: @unchecked Sendable {
         #expect(try store.tombstones("entry") == [id.uuidString.lowercased()])
     }
 
+    /// A command could name a second amount for a new transfer inside one currency. Ten
+    /// dollars left one account and fifty arrived in the other: the accounts held 40 USD
+    /// more, and the net change, which counts a transfer as nothing, stayed where it was.
+    @Test func newTransferWithinOneCurrencyMovesOneAmount() throws {
+        let store = try newStore()
+        let envelope = try addAccount(store, "Envelope", "USD")
+        let tin = try addAccount(store, "Tin", "USD")
+        let pocket = try addAccount(store, "Pocket", "EUR")
+        try store.apply(.setRate(currency: "EUR", day: day("2024-03-01"), value: amount("1.25")))
+        let settings = PeriodSettings()
+        var draft = EntryDraft(
+            kind: .transfer, day: day("2024-03-02"), accountID: envelope, amount: amount("10"),
+            counterAccountID: tin, counterAmount: amount("50")
+        )
+        #expect(throws: LedgerError.transferAmountsDiffer) { try store.apply(.recordEntry(draft)) }
+        draft.counterAmount = amount("9.99")
+        #expect(throws: LedgerError.transferAmountsDiffer) { try store.apply(.recordEntry(draft)) }
+        #expect(store.snapshot.entries.isEmpty)
+        #expect(try store.changeSequence() == 4)
+
+        // The same amount named twice is one amount, and so is one named once.
+        draft.counterAmount = amount("10")
+        let id = try #require(try store.apply(.recordEntry(draft)))
+        draft.counterAmount = nil
+        try store.apply(.recordEntry(draft))
+        #expect(store.snapshot.balance(of: envelope).text == "-20")
+        #expect(store.snapshot.balance(of: tin).text == "20")
+        #expect(store.snapshot.holdings(on: day("2024-03-02")).total.isZero)
+        #expect(store.snapshot.summary(of: .allTime, scope: .all, settings: settings).net.isZero)
+
+        // An edit is held to it too: this transfer never had two amounts to keep.
+        draft.counterAmount = amount("50")
+        #expect(throws: LedgerError.transferAmountsDiffer) { try store.apply(.updateEntry(id, draft)) }
+        #expect(store.snapshot.entry(id)?.postings.map(\.amount.text) == ["-10", "10"])
+
+        // Between two currencies each side has its own amount, as before.
+        draft.counterAccountID = pocket
+        draft.counterAmount = amount("8")
+        try store.apply(.updateEntry(id, draft))
+        #expect(store.snapshot.entry(id)?.postings.map(\.amount.text) == ["-10", "8"])
+        // Back inside one currency, the 8 that was euros is not taken for dollars.
+        draft.counterAccountID = tin
+        #expect(throws: LedgerError.transferAmountsDiffer) { try store.apply(.updateEntry(id, draft)) }
+    }
+
     @Test func foreignEntryNeedsARateAndBooksAtIt() throws {
         let store = try newStore()
         let eur = try addAccount(store, "Pocket", "EUR")
@@ -404,6 +449,77 @@ final class FirstFailure: @unchecked Sendable {
         #expect(stale.snapshot.rate(for: "EUR") == Amount(160))
         try stale.apply(.setRate(currency: "EUR", day: date, value: Amount(165)))
         #expect(try ledger.open().snapshot.rate(for: "EUR") == Amount(165))
+    }
+
+    /// Two connections on one file. A rate editor opens on 1.25 USD per EUR, the other
+    /// connection saves 2, and the editor then saves the 1.25 it opened with. That replaced
+    /// the 2 unseen, and the holdings went from 22 USD back to 17.50.
+    @Test func staleRateDoesNotPutBackAnEarlierQuote() throws {
+        let ledger = try TemporaryLedger()
+        let writer = try ledger.open()
+        let pocket = try addAccount(writer, "Pocket", "EUR")
+        let envelope = try addAccount(writer, "Envelope", "USD")
+        _ = try addAccount(writer, "Purse", "GBP")
+        let date = day("2024-03-02")
+        func quote(_ value: String, on day: LedgerDay = date, replacing: ReplacedQuote = .published) -> LedgerCommand {
+            .setRate(currency: "EUR", day: day, value: amount(value), replacing: replacing)
+        }
+        try writer.apply(quote("1.25"))
+        try writer.apply(.setBalance(accountID: pocket, target: amount("6"), day: date, note: ""))
+        try writer.apply(.setBalance(accountID: envelope, target: amount("10"), day: date, note: ""))
+        func holdings() throws -> String {
+            try ledger.open().snapshot.holdings(on: date).total.text
+        }
+        #expect(try holdings() == "17.5")
+
+        let stale = try ledger.open()
+        // What a rate editor holds from the moment it opens.
+        let opened = stale.snapshot.quote(for: "EUR", on: date)
+        #expect(opened == Rate(currency: "EUR", day: date, value: amount("1.25")))
+        try writer.apply(quote("2"))
+        #expect(try holdings() == "22")
+        let saved = try writer.changeSequence()
+
+        // The stale store has not read the file since, so the quote it last published is the
+        // one the rate was entered over, named or not. Another value fares no better.
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.25")) }
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.25", replacing: .quote(opened))) }
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.3", replacing: .quote(opened))) }
+        #expect(try writer.changeSequence() == saved)
+        #expect(try holdings() == "22")
+
+        // A command that has nothing to do with rates brings the store up to date. The
+        // editor is still open on the first quote, and its rate is still refused.
+        _ = try addCategory(stale, .expense, "Food")
+        #expect(stale.snapshot.rate(for: "EUR", on: date)?.text == "2")
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("1.25", replacing: .quote(opened))) }
+        #expect(try holdings() == "22")
+
+        // A rate entered over the quote as it is now is saved.
+        try stale.apply(quote("2.1", replacing: .quote(stale.snapshot.quote(for: "EUR", on: date))))
+        #expect(try holdings() == "22.6")
+
+        // A later day has no quote of its own. The one in effect there is the same one, so
+        // a rate for that day is entered over it, and the first such rate counts as well.
+        let later = day("2024-03-05")
+        #expect(throws: LedgerError.rateChanged) { try writer.apply(quote("2.2", on: later)) }
+        try writer.refresh()
+        try writer.apply(quote("2.2", on: later))
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(quote("2.3", on: later)) }
+        #expect(try ledger.open().snapshot.rates.filter { $0.currency == "EUR" }.map(\.value.text) == ["2.1", "2.2"])
+        // It leaves the day before it alone: the rate there is still entered over 2.1.
+        try stale.apply(quote("2.15", replacing: .quote(Rate(currency: "EUR", day: date, value: amount("2.1")))))
+
+        // An editor that opened on no rate at all is refused once there is one.
+        try stale.refresh()
+        let pound: (String, ReplacedQuote) -> LedgerCommand = {
+            .setRate(currency: "GBP", day: date, value: amount($0), replacing: $1)
+        }
+        #expect(stale.snapshot.quote(for: "GBP", on: date) == nil)
+        try writer.apply(pound("1.5", .published))
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(pound("1.4", .quote(nil))) }
+        #expect(throws: LedgerError.rateChanged) { try stale.apply(pound("1.4", .published)) }
+        #expect(try ledger.open().snapshot.rate(for: "GBP", on: date)?.text == "1.5")
     }
 
     /// Two connections on one file. The first opens a 5 USD expense for editing, the second
@@ -1027,6 +1143,68 @@ final class FirstFailure: @unchecked Sendable {
         #expect(store.snapshot.entry(transfer.id)?.note == "moved")
     }
 
+    /// The batch check looked at an adjustment's category and nothing else. One with no
+    /// origin, one valued against its own direction and one of zero were all committed, and
+    /// the ledger then refused to save the zero one again, even for a new note.
+    @Test func importedAdjustmentIsHeldToTheLedgersOwnRules() throws {
+        let store = try newStore()
+        let tin = Account(id: UUID(), name: "Tin", currency: "EUR", icon: "bag", color: "red", position: 0)
+        let books = LedgerCore.Category(id: UUID(), kind: .expense, name: "Books", icon: "book", color: "blue", position: 0)
+        func batch(_ entries: [Entry]) -> ImportBatch {
+            ImportBatch(
+                receiptID: UUID(), fileDigest: "00", cutoffDay: day("2024-03-02"), reportingCurrency: "USD",
+                accounts: [tin], categories: [books], entries: entries,
+                openings: [ImportedOpening(id: UUID(), accountID: tin.id, amount: .zero)],
+                reportingOpening: nil, rates: [], rows: [], closings: []
+            )
+        }
+        func adjustment(_ native: String, value: String, origin: AdjustmentOrigin? = .snapshot, sequence: Int = 0) -> Entry {
+            Entry(
+                id: UUID(), day: day("2024-03-01"), sequence: sequence, kind: .adjustment,
+                postings: [Posting(accountID: tin.id, amount: amount(native))],
+                reportingAmount: amount(value), origin: origin
+            )
+        }
+        let expense = Entry(
+            id: UUID(), day: day("2024-03-01"), sequence: 0, kind: .expense,
+            postings: [Posting(accountID: tin.id, amount: amount("-4"))], categoryID: books.id,
+            reportingAmount: amount("-5"), origin: .manual
+        )
+        let refused: [(Entry, String)] = [
+            (adjustment("2", value: "2.5", origin: nil), "A balance adjustment does not say where it comes from."),
+            (adjustment("0", value: "0"), "A balance adjustment moves nothing."),
+            (adjustment("0", value: "2.5"), "A balance adjustment moves nothing."),
+            (adjustment("2", value: "-2.5"), "A balance adjustment has a value in the wrong direction."),
+            (adjustment("-2", value: "2.5"), "A balance adjustment has a value in the wrong direction."),
+            (expense, "Only a balance adjustment has an origin."),
+        ]
+        for (entry, reason) in refused {
+            #expect(throws: LedgerError.invalidImport(reason)) { try store.apply(.importBatch(batch([entry]))) }
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+
+        // Either direction goes in with a value that points the same way, or with none.
+        let up = adjustment("2", value: "2.5", sequence: 0)
+        let down = adjustment("-3", value: "-3.75", origin: .funding, sequence: 1)
+        let unvalued = adjustment("5", value: "0", sequence: 2)
+        try store.apply(.importBatch(batch([up, down, unvalued])))
+        #expect(store.snapshot.balance(of: tin.id).text == "4")
+
+        // What was committed can be saved again: a new day and note on each of them.
+        for entry in [up, down, unvalued] {
+            try store.apply(.updateEntry(entry.id, EntryDraft(
+                kind: .adjustment, day: day("2024-02-28"), accountID: tin.id, amount: entry.postings[0].amount,
+                note: "counted"
+            )))
+            let saved = try #require(store.snapshot.entry(entry.id))
+            #expect(saved.note == "counted")
+            #expect(saved.postings == entry.postings)
+            #expect(saved.reportingAmount == entry.reportingAmount)
+            #expect(saved.origin == entry.origin)
+        }
+    }
+
     /// The openings are worked out from the movements through the cutoff day. A batch whose
     /// day was moved to before one of its entries used to pass the check and commit.
     @Test func importedEntriesAndValuesKeepToTheCutoffDay() throws {
@@ -1045,9 +1223,10 @@ final class FirstFailure: @unchecked Sendable {
             openings: [ImportedOpening(id: UUID(), accountID: tin.id, amount: amount("10"))],
             reportingOpening: ReportingOpening(
                 id: UUID(), currency: "USD", amount: amount("12.5"), cutoffDay: day("2024-03-02"),
-                cutoffValue: amount("7.5"), method: "rates"
+                cutoffValue: amount("7.5"), method: .rates
             ),
-            rates: [Rate(currency: "EUR", day: day("2024-03-02"), value: amount("1.25"))], rows: [], closings: []
+            rates: [Rate(currency: "EUR", day: day("2024-03-02"), value: amount("1.25"))], rows: [],
+            closings: [ReceiptClosing(ordinal: 0, name: "Tin", balance: amount("6"), currency: "EUR", accountID: tin.id)]
         )
 
         var early = sound
@@ -1076,6 +1255,38 @@ final class FirstFailure: @unchecked Sendable {
         try store.apply(.importBatch(sound))
         #expect(store.snapshot.balance(of: tin.id).text == "6")
         #expect(store.snapshot.reportingOpening?.cutoffDay == day("2024-03-02"))
+        #expect(store.snapshot.reportingOpening?.method == .rates)
+    }
+
+    /// The way an opening value was arrived at decides how an import checks it. A file that
+    /// names a way this version does not know is not opened as if it had been checked.
+    @Test func openingValueOfAnUnknownMethodIsNotRead() throws {
+        let ledger = try TemporaryLedger()
+        let tin = Account(id: UUID(), name: "Tin", currency: "USD", icon: "bag", color: "red", position: 0)
+        var batch = ImportBatch(
+            receiptID: UUID(), fileDigest: "00", cutoffDay: day("2024-03-02"), reportingCurrency: "USD",
+            accounts: [tin], categories: [], entries: [],
+            openings: [ImportedOpening(id: UUID(), accountID: tin.id, amount: amount("7"))],
+            reportingOpening: ReportingOpening(
+                id: UUID(), currency: "USD", amount: amount("7"), cutoffDay: day("2024-03-02"),
+                cutoffValue: amount("7"), method: .rates
+            ),
+            rates: [], rows: [],
+            closings: [ReceiptClosing(ordinal: 0, name: "Tin", balance: amount("7"), currency: "USD", accountID: tin.id)]
+        )
+        // A supplied total is the other way this version knows, with or without balances.
+        batch.reportingOpening?.method = .total
+        try batch.validate()
+        batch.closings = []
+        try batch.validate()
+        try ledger.open().apply(.importBatch(batch))
+        #expect(try ledger.open().snapshot.reportingOpening?.method == .total)
+
+        let database = try SQLiteDatabase(path: ledger.path)
+        try database.run("UPDATE reporting_opening SET method = 'estimate'")
+        #expect(throws: SQLiteError.self) { try ledger.open() }
+        try database.run("UPDATE reporting_opening SET method = 'rates'")
+        #expect(try ledger.open().snapshot.reportingOpening?.method == .rates)
     }
 
     /// An import tells names apart that differ only in the space around them. Saving a new
@@ -1317,10 +1528,11 @@ final class FirstFailure: @unchecked Sendable {
             postings: [Posting(accountID: tin.id, amount: amount("-4"))], categoryID: books.id,
             reportingAmount: amount("-4"), receiptID: receiptID, sourceOrdinal: 1
         )
-        func row(_ ordinal: Int, _ iso: String?, entry: UUID? = nil) -> ReceiptRow {
+        // Each row keeps its source, whose first field is the date its day was read from.
+        func row(_ ordinal: Int, _ date: String, entry: UUID? = nil) -> ReceiptRow {
             ReceiptRow(
-                id: UUID(), ordinal: ordinal, day: iso.map(day), fingerprint: nil,
-                outcome: entry == nil ? .skippedWithError : .applied, entryID: entry, source: [],
+                id: UUID(), ordinal: ordinal, day: LedgerDay(legacyCSV: date), fingerprint: nil,
+                outcome: entry == nil ? .skippedWithError : .applied, entryID: entry, source: [date, "Expense"],
                 error: entry == nil ? "Unreadable amount" : nil
             )
         }
@@ -1329,7 +1541,7 @@ final class FirstFailure: @unchecked Sendable {
             accounts: [tin], categories: [books], entries: [expense],
             openings: [ImportedOpening(id: UUID(), accountID: tin.id, amount: amount("10"))],
             reportingOpening: nil, rates: [],
-            rows: [row(0, "2024-03-02"), row(1, "2024-03-01", entry: expense.id), row(2, nil)], closings: []
+            rows: [row(0, "02.03.2024"), row(1, "01.03.2024", entry: expense.id), row(2, "31.02.2024")], closings: []
         )
         try store.apply(.importBatch(batch))
         let database = try SQLiteDatabase(path: ledger.path)

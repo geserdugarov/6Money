@@ -139,6 +139,15 @@ public struct Entry: Sendable, Hashable, Identifiable {
     /// A transfer's destination posting.
     public var counterPosting: Posting? { postings.count > 1 ? postings[1] : nil }
 
+    /// Whether this is a transfer between the two accounts, in either direction, that credits
+    /// another amount than it debits. Within one currency only an import leaves one, and it
+    /// keeps its two amounts for as long as it runs between those accounts.
+    public func keepsTwoAmounts(between first: UUID, and second: UUID) -> Bool {
+        guard kind == .transfer, let received = counterPosting else { return false }
+        return Set([accountID, received.accountID]) == Set([first, second])
+            && received.amount.magnitude != postings[0].amount.magnitude
+    }
+
     /// The signed native movement on one account, or nil when the entry does not touch it.
     public func movement(on accountID: UUID) -> Amount? {
         var total: Amount?
@@ -164,18 +173,26 @@ public struct Rate: Sendable, Hashable {
 
 /// The all-accounts balance before the first recorded movement, in the reporting currency.
 public struct ReportingOpening: Sendable, Hashable {
+    /// Where the cutoff value came from. An import checks each kind in its own way, so a
+    /// value of a kind this version does not know is never taken on trust.
+    public enum Method: String, Sendable {
+        /// The closing balances, valued at the import's rates.
+        case rates
+        /// A total the user supplied for those balances.
+        case total
+    }
+
     public var id: UUID
     public var currency: String
     public var amount: Amount
     public var cutoffDay: LedgerDay
     /// The combined value of the closing balances on the cutoff day.
     public var cutoffValue: Amount
-    /// `rates` when the cutoff value came from valued balances, `total` when it was supplied.
-    public var method: String
+    public var method: Method
 
     public init(
         id: UUID, currency: String, amount: Amount, cutoffDay: LedgerDay,
-        cutoffValue: Amount, method: String
+        cutoffValue: Amount, method: Method
     ) {
         self.id = id
         self.currency = currency

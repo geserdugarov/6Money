@@ -1,8 +1,34 @@
 import LedgerCore
 import LedgerStore
 import OneMoneyCSV
+import SQLite3
 import UIKit
 import XCTest
+
+/// Holds a ledger file locked against every other connection, as a writer does for the
+/// length of a commit. Reads by the app wait for it and then fail.
+private final class ExclusiveLock {
+    private var handle: OpaquePointer?
+
+    init(path: String) throws {
+        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              sqlite3_exec(handle, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK else {
+            sqlite3_close_v2(handle)
+            handle = nil
+            throw CocoaError(.fileLocking)
+        }
+    }
+
+    func release() {
+        sqlite3_exec(handle, "ROLLBACK", nil, nil, nil)
+        sqlite3_close_v2(handle)
+        handle = nil
+    }
+
+    deinit {
+        release()
+    }
+}
 
 /// Flows where the ledger file is written from outside the app: a second connection changes
 /// it while the app has a form open, or fills it before the app starts. The app runs on a
@@ -39,15 +65,20 @@ final class OtherWriterTests: XCTestCase {
         try XCTUnwrap(Amount(text: text))
     }
 
-    /// A second connection to the scratch ledger the app was launched on.
-    private func otherConnection(to scratch: String) throws -> LedgerStore {
+    /// Where the app keeps the scratch ledger it was launched on.
+    private func scratchPath(_ scratch: String) throws -> String {
         guard AppContainer.isVisible else {
             throw XCTSkip("The app's ledger file can be reached from the test runner only in the Simulator.")
         }
         let container = try XCTUnwrap(AppContainer.url, "The tested app's container was not found")
         let path = container.appendingPathComponent("tmp/scratch-\(scratch).sqlite").path
         XCTAssertTrue(FileManager.default.fileExists(atPath: path), "The app created its scratch ledger")
-        return try LedgerStore(path: path, defaultCurrency: "USD")
+        return path
+    }
+
+    /// A second connection to the scratch ledger the app was launched on.
+    private func otherConnection(to scratch: String) throws -> LedgerStore {
+        try LedgerStore(path: try scratchPath(scratch), defaultCurrency: "USD")
     }
 
     /// Starts the app once, so that it creates its scratch ledger, and closes it again. What
@@ -252,6 +283,209 @@ final class OtherWriterTests: XCTestCase {
         try other.refresh()
         XCTAssertEqual(other.snapshot.balance(of: wallet), Amount(100))
         XCTAssertEqual(other.snapshot.entries.filter { $0.kind == .adjustment }.count, 2, "The typed balance is corrected to")
+    }
+
+    /// The Balance sheet opens at 0 USD. Another connection makes the balance 7 and then
+    /// holds the file locked. Save, with the field as it opened, could not read the file,
+    /// compared the field with the 0 it still had, and said that the balance already matched.
+    @MainActor
+    func testUnreadableLedgerConfirmsNoBalance() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, _) = try walletAndFood(in: other)
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts"])
+        button(app, "BEGINSWITH", "Wallet, 0").tap()
+        app.buttons["account-action-Balance"].tap()
+        let field = app.textFields["Actual balance"]
+        assertExists(field, "The Balance sheet opens")
+        XCTAssertEqual(field.value as? String, "0")
+
+        try other.apply(.setBalance(accountID: wallet, target: Amount(7), day: LedgerDay.today(), note: ""))
+        let lock = try ExclusiveLock(path: try scratchPath(scratch))
+        app.buttons["Save"].tap()
+        // The app waits for the lock for some seconds before it gives up on the read.
+        XCTAssertTrue(
+            app.staticTexts["The ledger could not be read, so this balance was not checked against it. Try again."]
+                .waitForExistence(timeout: 30),
+            "The sheet says that it could not check the balance"
+        )
+        XCTAssertFalse(app.staticTexts["The balance already matches."].exists, "Nothing is confirmed unread")
+        XCTAssertEqual(field.value as? String, "0", "The field is as it was")
+        keepScreenshot(of: app, named: "balance-ledger-unreadable")
+
+        // Once the file can be read again, the same Save shows what it holds.
+        lock.release()
+        app.buttons["Save"].tap()
+        assertExists(
+            app.staticTexts["The balance changed somewhere else while this was open. It is shown as it is now."],
+            "The field is brought up to date"
+        )
+        XCTAssertEqual(field.value as? String, "7")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.entries.count, 1, "No correction was posted")
+    }
+
+    /// A 5 EUR expense has no rate to be valued at, and Save says so. Another connection
+    /// then saves the rate. The form checked its draft against the ledger it had on screen
+    /// and never read the file, so every further Save gave the same refusal. A subcategory
+    /// that was archived and restored elsewhere stayed archived to the form in the same way.
+    @MainActor
+    func testSaveReadsTheFileBeforeRefusingAgain() throws {
+        let (scratch, other) = try emptyScratch()
+        let today = LedgerDay.today()
+        _ = try other.apply(.createAccount(AccountDraft(name: "Pocket", currency: "EUR", icon: "banknote", color: "green")))
+        let books = try XCTUnwrap(try other.apply(.createCategory(
+            CategoryDraft(kind: .expense, name: "Books", icon: "book", color: "sky")
+        )))
+        let print = try XCTUnwrap(try other.apply(.createCategory(
+            CategoryDraft(kind: .expense, parentID: books, name: "Print", icon: "book", color: "sky")
+        )))
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        app.buttons["Add entry"].tap()
+        app.buttons["Books"].tap()
+        app.buttons["Print"].tap()
+        type("5", on: app)
+        app.buttons["Save"].tap()
+        let needsRate = app.staticTexts["Set an exchange rate for EUR in Settings first."]
+        assertExists(needsRate, "Without a rate the expense cannot be valued")
+
+        // The rate arrives and the subcategory is archived: one reason goes and another comes.
+        try other.apply(.setRate(currency: "EUR", day: today, value: try amount("1.25")))
+        try other.apply(.setCategoryArchived(print, true))
+        app.buttons["Save"].tap()
+        let archived = app.staticTexts["That category is archived. Choose another one, or restore it first."]
+        assertExists(archived, "The form reads the file and gives the reason that holds now")
+        XCTAssertFalse(needsRate.exists, "The rate is no longer what is missing")
+        assertExists(app.buttons["Print, archived"], "The subcategory is shown as the file has it")
+        keepScreenshot(of: app, named: "entry-refusal-after-reading-the-file")
+        try other.refresh()
+        XCTAssertTrue(other.snapshot.entries.isEmpty, "Nothing was saved yet")
+
+        // Restored elsewhere, it takes the expense on the next Save.
+        try other.apply(.setCategoryArchived(print, false))
+        app.buttons["Save"].tap()
+        assertExists(
+            button(app, "BEGINSWITH", "Expense, Books (Print), Pocket, \(minus)5\(gap)€"),
+            "The expense is saved once nothing stands in its way"
+        )
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.entries.map(\.categoryID), [print])
+        XCTAssertEqual(other.snapshot.entries.map(\.reportingAmount), [try amount("-6.25")], "It is valued at the new rate")
+    }
+
+    /// The rate form opens on 1,25 $ for a euro, and another connection saves 2. Save, with
+    /// the field as it opened, wrote the 1,25 back over the 2: 6 EUR and 10 USD went from
+    /// 22 $ to 17,50 $ with nobody having seen the 2.
+    @MainActor
+    func testRateEditorDoesNotPutBackAnEarlierRate() throws {
+        let (scratch, other) = try emptyScratch()
+        let today = LedgerDay.today()
+        for (name, currency, balance) in [("Pocket", "EUR", 6), ("Envelope", "USD", 10)] {
+            let id = try XCTUnwrap(try other.apply(.createAccount(
+                AccountDraft(name: name, currency: currency, icon: "banknote", color: "green")
+            )))
+            if currency == "EUR" {
+                try other.apply(.setRate(currency: "EUR", day: today, value: try amount("1.25")))
+            }
+            try other.apply(.setBalance(accountID: id, target: Amount(balance), day: today, note: ""))
+        }
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts", "-show", "settings"])
+        let rates = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Exchange rates")).firstMatch
+        assertExists(rates, "Settings opens")
+        rates.tap()
+        let row = button(app, "BEGINSWITH", "1 EUR")
+        assertExists(row, "The euro is listed")
+        row.tap()
+        let field = app.textFields.firstMatch
+        assertExists(field, "The rate form opens")
+        XCTAssertEqual(field.value as? String, "1,25")
+
+        try other.apply(.setRate(currency: "EUR", day: today, value: Amount(2)))
+        app.buttons["Save"].tap()
+        // The whole sentence is longer than a query by identifier may be.
+        let refusal = text(app, startingWith: "This rate was changed somewhere else while it was open here")
+        assertExists(refusal, "The form says why nothing was saved")
+        XCTAssertTrue(refusal.label.hasSuffix("Check it as it is now and make your change again."), refusal.label)
+        XCTAssertEqual(field.value as? String, "2", "The field shows the rate the ledger holds now")
+        keepScreenshot(of: app, named: "rate-changed-elsewhere")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.rate(for: "EUR", on: today), Amount(2), "The newer rate stands")
+        XCTAssertEqual(other.snapshot.holdings(on: today).total, Amount(22))
+
+        // A rate entered over the one now shown is saved.
+        field.typeText(",5")
+        app.buttons["Save"].tap()
+        assertExists(
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "1 EUR", "2,5\(gap)$")).firstMatch,
+            "The list shows the rate that was saved"
+        )
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.rate(for: "EUR", on: today), try amount("2.5"))
+    }
+
+    /// An account was named `All accounts`. The scope menu then listed that title twice, and
+    /// the header read the same whichever of the two was chosen.
+    @MainActor
+    func testAccountNamedAllAccountsIsToldApartFromTheTotal() throws {
+        let (scratch, other) = try emptyScratch()
+        for (name, balance) in [("All accounts", 10), ("Card", 7)] {
+            let id = try XCTUnwrap(try other.apply(.createAccount(
+                AccountDraft(name: name, currency: "USD", icon: "banknote", color: "green")
+            )))
+            try other.apply(.setBalance(accountID: id, target: Amount(balance), day: LedgerDay.today(), note: ""))
+        }
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        button(app, "BEGINSWITH", "All accounts, 17").tap()
+        let account = app.buttons["All accounts (USD)"]
+        assertExists(account, "The account takes its currency, so it does not read like the total")
+        XCTAssertEqual(
+            app.buttons.matching(NSPredicate(format: "label == %@", "All accounts")).count, 1,
+            "One item stands for every account together"
+        )
+        keepScreenshot(of: app, named: "scope-menu-account-named-all-accounts")
+        account.tap()
+        assertExists(element(app, labelled: "All accounts (USD), 10\(gap)$"), "The header names the account as the menu did")
+        keepScreenshot(of: app, named: "header-account-named-all-accounts")
+        button(app, "BEGINSWITH", "All accounts (USD), 10").tap()
+        app.buttons["All accounts"].tap()
+        assertExists(element(app, labelled: "All accounts, 17\(gap)$"), "The total is back under its own title")
+
+        // The name is the user's. The Accounts list shows it as it is stored.
+        app.tabBars.buttons["Accounts"].tap()
+        assertExists(button(app, "BEGINSWITH", "All accounts, 10"), "The account keeps its name in the list")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.accounts.map(\.name), ["All accounts", "Card"])
+    }
+
+    /// A category with spending this month is archived. Its tile stayed on the grid, looked
+    /// and read like the others, and did nothing when it was tapped.
+    @MainActor
+    func testArchivedCategoryTileIsMarkedAndTurnedOff() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, food) = try walletAndFood(in: other)
+        let fun = try XCTUnwrap(try other.apply(.createCategory(
+            CategoryDraft(kind: .expense, name: "Fun", icon: "film", color: "pink")
+        )))
+        for (category, spent) in [(food, 5), (fun, 3)] {
+            try other.apply(.recordEntry(EntryDraft(
+                kind: .expense, day: LedgerDay.today(), accountID: wallet, amount: Amount(spent), categoryID: category
+            )))
+        }
+        try other.apply(.setCategoryArchived(food, true))
+
+        let app = launch(["-scratch", scratch, "-tab", "categories"])
+        let archived = app.buttons["Food, archived, 5\(gap)$"]
+        assertExists(archived, "The tile keeps its total and says that the category is archived")
+        XCTAssertFalse(archived.isEnabled, "It starts no entry, and says so")
+        let active = app.buttons["Fun, 3\(gap)$"]
+        XCTAssertTrue(active.isEnabled, "An active category is as it was")
+        keepScreenshot(of: app, named: "categories-archived-tile")
+        active.tap()
+        assertExists(app.staticTexts["entry-amount"], "An active category still starts an entry")
+        assertExists(app.buttons["Category, Fun"], "In the category that was tapped")
     }
 
     /// A new expense is about to be filed under a subcategory when another connection
