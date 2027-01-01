@@ -1779,13 +1779,17 @@ final class FirstFailure: @unchecked Sendable {
         let expense = Entry(
             id: UUID(), day: day("2024-03-01"), sequence: 0, kind: .expense,
             postings: [Posting(accountID: tin.id, amount: amount("-4"))], categoryID: books.id,
+            categoryAmount: Money(amount: amount("4"), currency: "USD"),
             reportingAmount: amount("-4"), receiptID: receiptID, sourceOrdinal: 1
         )
         // Each row keeps its source, whose first field is the date its day was read from.
+        // The applied row also states the 4 USD its entry moves. A skipped one has no
+        // readable amount.
         func row(_ ordinal: Int, _ date: String, entry: UUID? = nil) -> ReceiptRow {
             ReceiptRow(
                 id: UUID(), ordinal: ordinal, day: LedgerDay(legacyCSV: date), fingerprint: nil,
-                outcome: entry == nil ? .skippedWithError : .applied, entryID: entry, source: [date, "Expense"],
+                outcome: entry == nil ? .skippedWithError : .applied, entryID: entry,
+                source: [date, "Expense", "Tin", "Books", entry == nil ? "abc" : "4", "USD", "4", "USD", "", ""],
                 error: entry == nil ? "Unreadable amount" : nil
             )
         }

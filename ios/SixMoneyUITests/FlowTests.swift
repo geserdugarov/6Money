@@ -166,6 +166,16 @@ final class FlowTests: XCTestCase {
         app.buttons["Account, Trip fund"].tap()
         app.buttons["Cash"].tap()
         XCTAssertEqual(app.staticTexts["entry-amount"].label, "0\(gap)$")
+        // Sent from the euro account again with nothing typed, the euros are asked for, and
+        // the 5 dollars the transfer stored as received are still there. They used to go
+        // with the field that the dollar account had emptied.
+        app.buttons["Account, Cash"].tap()
+        app.buttons["Trip fund"].tap()
+        XCTAssertEqual(app.buttons["Sent amount"].value as? String, "0")
+        XCTAssertEqual(app.buttons["Received amount"].value as? String, "5", "The receiving side never changed")
+        app.buttons["Account, Trip fund"].tap()
+        app.buttons["Cash"].tap()
+        XCTAssertEqual(app.staticTexts["entry-amount"].label, "0\(gap)$")
         app.buttons["Save"].tap()
         assertExists(app.staticTexts["Enter an amount greater than zero."], "The old euro amount cannot be saved in dollars")
         type("5", on: app)

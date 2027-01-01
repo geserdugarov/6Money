@@ -98,7 +98,8 @@ public enum ReplacedQuote: Sendable, Equatable {
 /// record saved again since then is left as it is and the command fails, with
 /// `accountChanged`, `categoryChanged` or `entryChanged`. A rate names the quote it takes
 /// over from in the same way, and fails with `rateChanged`. The default currency names the
-/// one it replaces, and fails with `reportingCurrencyChanged`.
+/// one it replaces, and fails with `reportingCurrencyChanged`. So does an import, which sets
+/// the default currency too.
 public enum LedgerCommand: Sendable {
     case createAccount(AccountDraft)
     /// Replaces an account's name, currency, icon and color with a draft. A draft that changes
@@ -131,7 +132,14 @@ public enum LedgerCommand: Sendable {
     /// command is refused: a field saved as it opened would put the earlier currency back,
     /// and the quotes entered in it with it.
     case setReportingCurrency(String, replacing: String? = nil)
-    case importBatch(ImportBatch)
+    /// Fills an empty ledger from a file and makes the batch's currency the default one.
+    /// `replacing` is the default currency the import was prepared under: the one its screen
+    /// started from and showed beside its own. Left out, it is the one in the store's
+    /// published snapshot. When another writer has changed the currency since, the command
+    /// is refused like a change of the default currency: a screen that took its currency
+    /// from the ledger would put the earlier one back, and the imported entries would then
+    /// keep it from being corrected.
+    case importBatch(ImportBatch, replacing: String? = nil)
     case deleteAllData
 }
 
@@ -169,7 +177,8 @@ public enum LedgerError: Error, Equatable, Sendable {
     /// The quote in effect was saved again after the rate that would take over from it was
     /// started.
     case rateChanged
-    /// The default currency was changed after the editor that would replace it was opened.
+    /// The default currency was changed after the editor or the import that would replace
+    /// it was opened.
     case reportingCurrencyChanged
     /// The ledger holds an account, category or entry in the last place an order has, so
     /// a new one cannot be put after it. No ledger made by the app or an import gets there.

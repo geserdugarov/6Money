@@ -250,7 +250,8 @@ public struct EntryForm: Sendable, Equatable {
     /// It is out of sight while the transfer shows one amount for both sides. A key typed
     /// into that amount drops what is held here, and a choice of account that brings the
     /// second field back fills it from the one amount. So the field never shows the amount
-    /// the transfer was opened with beside a new one.
+    /// the transfer was opened with beside a new one. While no key has been typed and the
+    /// one amount is empty, what is held here comes back as it was.
     public var counterAmount: Keypad
     public var note: String
     public var activeField: Field = .amount
@@ -407,11 +408,17 @@ public struct EntryForm: Sendable, Equatable {
     /// `replacing` is false where the choice returns a stored transfer to its own two
     /// accounts. The amount it stored as received is then still the one to show, unless a
     /// key has been typed since.
+    ///
+    /// An empty amount replaces nothing. A key that empties the one amount drops the amount
+    /// held here as it is typed. The amount is also emptied without a key, when the source
+    /// moves to another currency, and the held amount is then still the last one anybody
+    /// entered for the receiving side: 750 JPY that arrive as 5 USD, sent from a dollar
+    /// account and then from the yen account again, still arrive as 5 USD.
     private mutating func receive(
         _ shared: (amount: Keypad, currency: String)?, replacing: Bool, in snapshot: LedgerSnapshot
     ) {
         guard let shared, needsCounterAmount(in: snapshot), shared.currency == counterCurrency(in: snapshot),
-              replacing || counterAmount.isEmpty else { return }
+              counterAmount.isEmpty || (replacing && !shared.amount.isEmpty) else { return }
         counterAmount = shared.amount
         counterAmountCurrency = shared.currency
     }
@@ -650,11 +657,15 @@ public struct BalanceForm: Sendable, Equatable {
     /// The currency the account had when the field was last brought in line with the ledger.
     /// A typed balance is an amount of it.
     private var currency: String?
+    /// The default currency at that time. The adjustment a typed balance posts is valued in
+    /// it as it is saved.
+    private var reportingCurrency: String
 
     public init(accountID: UUID, day: LedgerDay, snapshot: LedgerSnapshot) {
         self.accountID = accountID
         self.day = day
         currency = snapshot.account(accountID)?.currency
+        reportingCurrency = snapshot.reportingCurrency
         prefilled = BalanceForm.fieldText(snapshot.balance(of: accountID, through: day))
     }
 
@@ -667,19 +678,23 @@ public struct BalanceForm: Sendable, Equatable {
 
     /// Takes in a snapshot that replaced the one the field was filled in from. A field the
     /// user has not edited follows the balance, as it follows the day. A typed one stays,
-    /// as long as the account still has the currency it was typed in.
+    /// as long as the account still has the currency it was typed in and the ledger the
+    /// default currency it had then.
     ///
-    /// The store refuses a balance for an account whose currency it has not read yet. Once
+    /// The store refuses a balance when either currency is one it has not read yet. Once
     /// the app has read the change, for a command that failed or one that had nothing to do
-    /// with it, nothing stood in the way: 500 typed as dollars was saved as 500 yen. So a
-    /// typed balance is emptied here when its account reads in another currency. Returns
-    /// true when that happened, so the sheet can say why.
+    /// with it, nothing stood in the way: 500 typed as dollars was saved as 500 yen, and
+    /// 10 typed for a euro account under dollars was booked as an adjustment of 1 600 yen.
+    /// So a typed balance is emptied here when its account reads in another currency, or
+    /// the ledger reports in another one. Returns true when that happened, so the sheet
+    /// can say why.
     @discardableResult
     public mutating func follow(_ snapshot: LedgerSnapshot) -> Bool {
         var emptied = false
         let current = snapshot.account(accountID)?.currency
-        if current != currency {
+        if current != currency || snapshot.reportingCurrency != reportingCurrency {
             currency = current
+            reportingCurrency = snapshot.reportingCurrency
             if let typed = editedText, !typed.isEmpty {
                 editedText = ""
                 emptied = true

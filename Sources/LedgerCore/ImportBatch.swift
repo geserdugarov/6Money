@@ -48,10 +48,11 @@ extension ImportBatch {
     ///
     /// The batch is a value with public fields. What the planner works out is checked again
     /// here: every file row carries the day of its own date field and keeps to the cutoff
-    /// day, an applied row and its entry name each other, the income or expense made from a
-    /// row is worth what that row records, each account reaches the closing balance the
-    /// receipt records for it, and closing balances come with an opening value that, with
-    /// the entries, makes what they are worth.
+    /// day, an applied row and its entry name each other, that entry moves what the row's
+    /// kept fields record, the income or expense made from a row is worth what that row
+    /// records, each account reaches the closing balance the receipt records for it, and
+    /// closing balances come with an opening value that, with the entries, makes what they
+    /// are worth.
     ///
     /// The records are new, so each starts at its first revision, and the order they bring
     /// stays within their own number. A later change adds one to a revision, and a new
@@ -229,6 +230,31 @@ extension ImportBatch {
             }
         }
 
+        // Whether an entry is the movement its file row records: of that type, with the
+        // row's first amount on an account in its currency, added by income and taken by
+        // an expense or a transfer, and with the row's second amount on the other side.
+        // That is the category side of income and an expense, and the account a transfer
+        // arrives on.
+        func moves(_ entry: Entry, _ recorded: ReceiptRow.Movement) -> Bool {
+            func holds(_ posting: Posting, _ amount: Amount, _ currency: String) -> Bool {
+                posting.amount == amount && accountCurrencies[posting.accountID] == currency
+            }
+            guard entry.kind == recorded.kind else { return false }
+            let (first, second) = (recorded.amount, recorded.amount2)
+            switch entry.kind {
+            case .income:
+                return holds(entry.postings[0], first.amount, first.currency) && entry.categoryAmount == second
+            case .expense:
+                return holds(entry.postings[0], first.amount.negated, first.currency)
+                    && entry.categoryAmount == second
+            case .transfer:
+                return holds(entry.postings[0], first.amount.negated, first.currency)
+                    && holds(entry.postings[1], second.amount, second.currency)
+            case .adjustment:
+                return false
+            }
+        }
+
         var linkedEntries = Set<UUID>()
         for row in rows {
             // The day is read from the row's date field, which the receipt keeps as the first
@@ -252,6 +278,32 @@ extension ImportBatch {
                       entry.day == row.day, linkedEntries.insert(entryID).inserted else {
                     throw invalid("An applied file row does not match the entry made from it.")
                 }
+                // The receipt keeps the row's fields as the file has them, and the entry
+                // is a field of the batch like any other. The totals below cannot tell
+                // which row an amount belongs to: two expenses of 10 and 30 with their
+                // amounts exchanged add up as before, on every account and across them,
+                // and the first day then reports 30 beside a row that records 10. So the
+                // entry is held to its own row here, before anything is worked out from it.
+                guard let recorded = row.movement, moves(entry, recorded) else {
+                    throw invalid("An entry made from a file row does not carry the type, the amounts and the currencies that row records.")
+                }
+                // Income and an expense are then valued the way the import values a row:
+                // the second amount where the file records it in the default currency,
+                // else the first where the account is in that currency, else the second
+                // at the batch's rate for its currency.
+                if recorded.kind != .transfer {
+                    let worth: Amount?
+                    if recorded.amount2.currency == reportingCurrency {
+                        worth = recorded.amount2.amount
+                    } else if recorded.amount.currency == reportingCurrency {
+                        worth = recorded.amount.amount
+                    } else {
+                        worth = rateValues[recorded.amount2.currency].map(recorded.amount2.amount.multiplied(by:))
+                    }
+                    guard let worth, entry.reportingAmount == (recorded.kind == .income ? worth : worth.negated) else {
+                        throw invalid("An income or expense from the file is not valued at the amount the file records or at the import's rate.")
+                    }
+                }
             case .skippedWithError:
                 guard row.entryID == nil else { throw invalid("A skipped file row names an entry.") }
             case .deleted:
@@ -262,31 +314,6 @@ extension ImportBatch {
         for entry in entries where entry.receiptID != nil || entry.sourceOrdinal != nil {
             guard linkedEntries.contains(entry.id) else {
                 throw invalid("An entry names a file row that is not its own.")
-            }
-        }
-
-        // The total below cannot tell which row a value belongs to. Two expenses of 10 and
-        // 30 with their values exchanged add up as before, and the first day then reports
-        // 30. So each income and expense made from a file row is valued here on its own,
-        // the way the import values a row: the category-side amount where the file records
-        // it in the default currency, else the account-side amount where the account is in
-        // that currency, else the category-side amount at the batch's rate for its currency.
-        for entry in entries where linkedEntries.contains(entry.id) {
-            guard entry.kind == .income || entry.kind == .expense else { continue }
-            let sent = entry.postings[0].amount.magnitude
-            let currency = accountCurrencies[entry.accountID]
-            let worth: Amount?
-            if let recorded = entry.categoryAmount, recorded.currency == reportingCurrency {
-                worth = recorded.amount
-            } else if currency == reportingCurrency {
-                worth = sent
-            } else if let recorded = entry.categoryAmount {
-                worth = rateValues[recorded.currency].map(recorded.amount.multiplied(by:))
-            } else {
-                worth = currency.flatMap { rateValues[$0] }.map(sent.multiplied(by:))
-            }
-            guard let worth, entry.reportingAmount == (entry.kind == .income ? worth : worth.negated) else {
-                throw invalid("An income or expense from the file is not valued at the amount the file records or at the import's rate.")
             }
         }
 
@@ -395,6 +422,33 @@ public struct ReceiptRow: Sendable, Hashable {
         self.entryID = entryID
         self.source = source
         self.error = error
+    }
+}
+
+extension ReceiptRow {
+    /// What a transaction record says moved, as its source fields read: the type in the
+    /// second field, an amount and its currency in the fifth and sixth, and a second amount
+    /// and its currency in the seventh and eighth. The first amount is on the record's own
+    /// account. The second is on the category side of income and an expense, and is what
+    /// the other account of a transfer receives. Both are unsigned.
+    struct Movement: Equatable {
+        var kind: EntryKind
+        var amount: Money
+        var amount2: Money
+    }
+
+    /// The movement the kept fields record, read the way the export decoder reads them. Nil
+    /// when they do not read as one, as in a row that was set aside.
+    var movement: Movement? {
+        guard source.count == 10, let kind = EntryKind(legacyCSV: source[1]),
+              let amount = Amount(legacyCSV: source[4]), let currency = CurrencyCode.legacyCSV(source[5]),
+              let amount2 = Amount(legacyCSV: source[6]), let currency2 = CurrencyCode.legacyCSV(source[7]) else {
+            return nil
+        }
+        return Movement(
+            kind: kind, amount: Money(amount: amount, currency: currency),
+            amount2: Money(amount: amount2, currency: currency2)
+        )
     }
 }
 

@@ -746,7 +746,18 @@ func exportData(rows: [String], closings: [String]) -> Data {
         let short = "An account does not reach its closing balance."
         refused(short) { $0.openings[opening].amount = amount("1") }
         refused(short) { $0.closings[closing].balance = amount("15") }
-        refused(short) { $0.entries[income].postings[0].amount = amount("21") }
+        // An entry from a file row is held to that row's own amount before the balance is.
+        refused("An entry made from a file row does not carry the type, the amounts and the currencies that row records.") {
+            $0.entries[income].postings[0].amount = amount("21")
+        }
+        // An entry that no row accounts for moves its account past the balance.
+        refused(short) {
+            $0.entries.append(Entry(
+                id: UUID(), day: day("2024-03-02"), sequence: $0.entries.count, kind: .adjustment,
+                postings: [Posting(accountID: envelope, amount: amount("1"))], reportingAmount: amount("1"),
+                origin: .funding
+            ))
+        }
         refused("A closing balance has no opening balance to work back to.") { $0.openings.remove(at: opening) }
         let stray = "A closing balance has no account of its own."
         refused(stray) { $0.closings[closing].accountID = UUID() }
@@ -967,10 +978,8 @@ func exportData(rows: [String], closings: [String]) -> Data {
             broken.entries[paid].reportingAmount = amount("-7.5")
             broken.entries[second].reportingAmount = amount("-29.5")
         }
-        // A rate the batch does not bring values nothing.
-        try refused { broken in
-            broken.entries[converted].categoryAmount = Money(amount: amount("4"), currency: "SEK")
-        }
+        // Euros on both sides need the batch's rate, and a batch without one values nothing.
+        try refused { $0.rates = [] }
         #expect(try store.changeSequence() == 0)
         #expect(store.snapshot.acceptsImport)
 
@@ -982,6 +991,162 @@ func exportData(rows: [String], closings: [String]) -> Data {
         }
         #expect(spent(on: "2024-03-01") == ["-10", "-9"])
         #expect(spent(on: "2024-03-02") == ["-30", "-7", "0"])
+    }
+
+    /// The check of each row's value read the amounts off the entry, and those are fields of
+    /// the batch like the value itself. Expenses of 10 and 30 USD had their category-side
+    /// amounts exchanged along with their values, and the batch was committed: March 1
+    /// reported 30 spent beside a receipt row that records 10.
+    @Test func importedEntryMovesWhatItsFileRowRecords() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "01.03.2024,Expense,Stage wallet,Props,10,USD,10,USD,,",
+                "02.03.2024,Expense,Stage wallet,Props,30,USD,30,USD,,",
+                "01.03.2024,Transfer,Stage wallet,Reserve tin,5,USD,5,USD,,",
+                "02.03.2024,Transfer,Stage wallet,Reserve tin,8,USD,8,USD,,",
+                "02.03.2024,Income,Stage wallet,Fees,10,USD,10,USD,,",
+                // Paid in euros and recorded in dollars on the category side.
+                "01.03.2024,Expense,Euro purse,Props,8,EUR,9,USD,,",
+                // The decoder reads a Russian type, a lowercase code and a trailing zero. The
+                // check reads the kept fields the same way.
+                "02.03.2024,Расход,Stage wallet,Props,7.50,usd,7.5,USD,,",
+            ],
+            closings: ["Stage wallet,60,USD", "Reserve tin,13,USD", "Euro purse,20,EUR"]
+        ))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        try batch.validate()
+        func index(_ ordinal: Int) throws -> Int {
+            try #require(batch.entries.firstIndex { $0.sourceOrdinal == ordinal })
+        }
+        func row(_ ordinal: Int) throws -> Int {
+            try #require(batch.rows.firstIndex { $0.ordinal == ordinal })
+        }
+
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        let unrecorded = "An entry made from a file row does not carry the type, the amounts and the currencies that row records."
+        func refused(_ change: (inout ImportBatch) throws -> Void) rethrows {
+            var broken = batch
+            try change(&broken)
+            #expect(throws: LedgerError.invalidImport(unrecorded)) { try store.apply(.importBatch(broken)) }
+        }
+        func exchange<Value>(_ field: WritableKeyPath<Entry, Value>, _ one: Int, _ other: Int, in batch: inout ImportBatch) {
+            let held = batch.entries[one][keyPath: field]
+            batch.entries[one][keyPath: field] = batch.entries[other][keyPath: field]
+            batch.entries[other][keyPath: field] = held
+        }
+
+        // The category side and the value exchanged. The postings stay, so each account
+        // still reaches its balance, and each value is the category-side amount beside it.
+        let (first, second) = (try index(0), try index(1))
+        try refused { broken in
+            exchange(\.categoryAmount, first, second, in: &broken)
+            exchange(\.reportingAmount, first, second, in: &broken)
+        }
+        // All three exchanged: the two entries agree with themselves and with every total.
+        try refused { broken in
+            exchange(\.postings, first, second, in: &broken)
+            exchange(\.categoryAmount, first, second, in: &broken)
+            exchange(\.reportingAmount, first, second, in: &broken)
+        }
+        // Two transfers between the same accounts with their amounts exchanged: the tin
+        // holds 8 at the end of March 1 where the file says 5.
+        let (early, late) = (try index(2), try index(3))
+        try refused { exchange(\.postings, early, late, in: &$0) }
+        // An expense and income of 10 on one account exchange their types, and with them
+        // their categories, signs and values.
+        let income = try index(4)
+        try refused { broken in
+            exchange(\.kind, first, income, in: &broken)
+            exchange(\.categoryID, first, income, in: &broken)
+            exchange(\.postings, first, income, in: &broken)
+            exchange(\.reportingAmount, first, income, in: &broken)
+        }
+        // The dollars the file records on the category side are dropped, and the euros are
+        // valued at the rate instead: 10 where the file says 9, made up for in the opening.
+        let recorded = try index(5)
+        try refused { broken in
+            broken.entries[recorded].categoryAmount = nil
+            broken.entries[recorded].reportingAmount = amount("-10")
+            broken.reportingOpening?.amount += amount("1")
+        }
+        // The 10 dollars leave the euro purse as 10 euros. Both openings make up for it.
+        let purse = try #require(batch.accounts.first { $0.name == "Euro purse" }).id
+        let wallet = try #require(batch.accounts.first { $0.name == "Stage wallet" }).id
+        try refused { broken in
+            broken.entries[first].postings[0].accountID = purse
+            for index in broken.openings.indices {
+                if broken.openings[index].accountID == purse { broken.openings[index].amount += amount("10") }
+                if broken.openings[index].accountID == wallet { broken.openings[index].amount -= amount("10") }
+            }
+        }
+        // An applied row states what moved. One that no longer does has nothing to hold
+        // its entry to.
+        let source = try row(0)
+        try refused { $0.rows[source].source[4] = "ten" }
+        try refused { $0.rows[source].source[1] = "Gift" }
+        try refused { $0.rows[source].source = Array($0.rows[source].source.prefix(4)) }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+
+        // As planned, the batch goes in, and each day reports what the file records for it.
+        try store.apply(.importBatch(batch))
+        func spent(on date: String) -> [String] {
+            store.snapshot.entries.filter { $0.day == day(date) && $0.kind == .expense }
+                .sorted { $0.sourceOrdinal! < $1.sourceOrdinal! }.map(\.reportingAmount.text)
+        }
+        #expect(spent(on: "2024-03-01") == ["-10", "-9"])
+        #expect(spent(on: "2024-03-02") == ["-30", "-7.5"])
+        let tin = try #require(batch.accounts.first { $0.name == "Reserve tin" }).id
+        #expect(store.snapshot.balance(of: tin, through: day("2024-03-01")).text == "5")
+    }
+
+    /// An import sets the default currency. A preview that took USD from an empty ledger was
+    /// confirmed after another writer had made the ledger's currency JPY, and the import put
+    /// USD back. The entries it brought then kept Settings from correcting that.
+    @Test func importNamesTheDefaultCurrencyItReplaces() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sixmoney-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("ledger.sqlite").path
+
+        // Transfers only and no closing balances: nothing in the file proposes a currency,
+        // so the import screen starts from the ledger's.
+        let export = try LegacyExport(data: exportData(
+            rows: ["02.03.2024,Transfer,Stage wallet,Reserve tin,5,USD,5,USD,,"], closings: []
+        ))
+        #expect(ImportPlanner.preview(export).proposedReportingCurrency == nil)
+        let here = try LedgerStore(path: path, defaultCurrency: "USD")
+        let opened = here.snapshot.reportingCurrency
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: opened, cutoffDay: day("2024-03-02")
+        ))
+
+        let other = try LedgerStore(path: path, defaultCurrency: "USD")
+        try other.apply(.setReportingCurrency("JPY"))
+
+        // This store has not read the change. It names the currency it last published.
+        #expect(throws: LedgerError.reportingCurrencyChanged) { try here.apply(.importBatch(batch)) }
+        // Once it has, for a command that failed or one that had nothing to do with it, only
+        // the currency the preview opened on tells that the USD was never chosen over JPY.
+        try here.refresh()
+        #expect(here.snapshot.reportingCurrency == "JPY")
+        #expect(throws: LedgerError.reportingCurrencyChanged) {
+            try here.apply(.importBatch(batch, replacing: opened))
+        }
+        #expect(here.snapshot.acceptsImport)
+        #expect(try here.receiptRows(changedAfter: 0).isEmpty)
+        try other.refresh()
+        #expect(other.snapshot.reportingCurrency == "JPY", "The newer currency stands")
+        #expect(other.snapshot.accounts.isEmpty)
+
+        // An import that names the currency the ledger has now replaces it, as one chosen
+        // on the import screen over the currency shown there does.
+        try here.apply(.importBatch(batch, replacing: "JPY"))
+        #expect(here.snapshot.reportingCurrency == "USD")
+        #expect(here.snapshot.entries.count == 1)
     }
 
     /// Resetting and importing the same file gives the new entries the IDs of the old ones.

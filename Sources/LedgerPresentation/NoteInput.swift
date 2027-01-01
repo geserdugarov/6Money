@@ -1,23 +1,23 @@
 import Foundation
 
-/// Reads what the note field is about to take in.
+/// Reads what the keyboard hands the note field.
 ///
 /// The field grows to a second line, and a field that does so takes the Return key as a line
 /// break in its text. The entry form uses that key to finish the note instead. A note can
 /// also hold line breaks of its own: an imported one keeps them, and so does pasted text.
 ///
-/// The field's control reports each edit before it happens, as the text the edit puts in.
-/// That is where the key can be told from a paste. The note before and after cannot: the key
-/// with an autocorrected word before it and a pasted line both add text that ends in a break.
+/// The keyboard hands the field's control each key as text to insert, before the note
+/// changes. That is where the key is told from a paste, which is put in another way and is
+/// never asked about here. The text itself cannot tell them apart: a clipboard can hold one
+/// line break and nothing else, and the note before and after looks the same for the key
+/// with an autocorrected word before it as for a pasted line.
 public enum NoteInput {
-    /// True when `replacement`, the text one edit puts in, is the Return key: one line break
-    /// and nothing else. The key ends the editing and adds nothing to the note.
+    /// True when `text`, which the keyboard hands over to insert, is the Return key: one line
+    /// break and nothing else. The key ends the editing and adds nothing to the note.
     ///
-    /// Autocorrection settles the word before the cursor as an edit of its own, ahead of the
-    /// key. Pasted text arrives whole, so a break it holds or ends in comes with other
-    /// characters and stays in the note. Text that is one break and nothing else reads like
-    /// the key, so the control passes `pasted` for an edit that comes from its Paste command.
-    public static func isReturnKey(_ replacement: String, pasted: Bool = false) -> Bool {
-        !pasted && replacement == "\n"
+    /// Autocorrection settles the word before the cursor on its own, ahead of the key. Text
+    /// of more than the one break is content, whatever it holds, and stays in the note.
+    public static func isReturnKey(_ text: String) -> Bool {
+        text == "\n"
     }
 }

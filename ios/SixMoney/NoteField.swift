@@ -6,7 +6,9 @@ import UIKit
 ///
 /// A SwiftUI field that grows takes Return as a line break and reports only the text after
 /// each edit. There the key cannot be told from pasted text that ends in a break. A text view
-/// asks before each edit and names the text it puts in, so a pasted line keeps its break.
+/// is handed each key by the keyboard as text to insert, before anything changes, and pasted
+/// text reaches it another way. So the key is known by how it arrives, and a pasted break
+/// stays in the note, also when it is all that was pasted.
 struct NoteField: UIViewRepresentable {
     @Binding var text: String
     /// True while the note is being edited. Setting it to false ends the editing.
@@ -63,13 +65,6 @@ struct NoteField: UIViewRepresentable {
             self.parent = parent
         }
 
-        func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
-            let pasted = (textView as? NoteTextView)?.isPasting ?? false
-            guard NoteInput.isReturnKey(text, pasted: pasted) else { return true }
-            textView.resignFirstResponder()
-            return false
-        }
-
         func textViewDidChange(_ textView: UITextView) {
             parent.text = textView.text
             // The height follows the text between one line and two.
@@ -86,14 +81,21 @@ struct NoteField: UIViewRepresentable {
     }
 }
 
-/// A text view that says when an edit comes from its Paste command. Pasted text that is one
-/// line break and nothing else reads like the Return key otherwise.
+/// A text view whose Return key ends the editing.
+///
+/// The keyboard hands every key to the view as text to insert, and Return as one line break.
+/// Pasted text is put in by the Paste command instead and does not pass through here.
+///
+/// The view once asked its delegate about each edit and took a replacement of one line break
+/// for the key, unless its Paste command was running at that moment. The system can finish
+/// a paste after that command has returned. A clipboard that held one line break then read
+/// like the key: the keyboard closed and nothing was pasted.
 final class NoteTextView: UITextView {
-    private(set) var isPasting = false
-
-    override func paste(_ sender: Any?) {
-        isPasting = true
-        defer { isPasting = false }
-        super.paste(sender)
+    override func insertText(_ text: String) {
+        guard NoteInput.isReturnKey(text) else {
+            super.insertText(text)
+            return
+        }
+        resignFirstResponder()
     }
 }

@@ -81,6 +81,15 @@ public struct Amount: Sendable, Hashable, Comparable, CustomStringConvertible {
         self.init(normalizing: digits, scale: fraction.count, negative: negative)
     }
 
+    /// Parses an amount field of the legacy export: unsigned, and within the bounds accepted
+    /// from a file.
+    public init?(legacyCSV text: String) {
+        guard !text.hasPrefix("-"), let amount = Amount(text: text), amount.isWithinInputBounds else {
+            return nil
+        }
+        self = amount
+    }
+
     /// Plain base ten with no exponent, no leading plus, and no redundant zeros. Zero is `0`.
     public var text: String {
         guard !digits.isEmpty else { return "0" }

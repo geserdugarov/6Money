@@ -18,6 +18,11 @@ struct ImportView: View {
     @State private var export: LegacyExport?
     @State private var preview = ImportPreview()
     @State private var currency = ""
+    /// The ledger's default currency when the summary was filled in. The field above starts
+    /// from it when the file proposes none, and the import names it as the one it replaces:
+    /// confirmed as it opened, the screen would otherwise put it back over a currency that
+    /// another writer has set since.
+    @State private var openedCurrency = ""
     /// The day the closing balances describe. The file's latest day is suggested. A file with
     /// no dated rows leaves this nil until the user chooses a day.
     @State private var cutoff: LedgerDay?
@@ -255,7 +260,8 @@ struct ImportView: View {
             switch result {
             case .success(let file):
                 preview = file.preview
-                currency = file.preview.proposedReportingCurrency ?? model.snapshot.reportingCurrency
+                openedCurrency = model.snapshot.reportingCurrency
+                currency = file.preview.proposedReportingCurrency ?? openedCurrency
                 cutoff = file.preview.lastDay
                 export = file.export
             case .failure(let failure):
@@ -270,9 +276,12 @@ struct ImportView: View {
             problem = "Choose the day these balances were true."
             return
         }
-        problem = nil
+        // A message from an earlier attempt stays until this one is answered. Taking it
+        // away here and putting the next one back a moment later made the form start over
+        // at its top, with the new message out of sight under the Import button.
         isImporting = true
         let delay = model.importDelay
+        let replaced = openedCurrency
         work = Task {
             let planned = await ImportView.plan(export, options, delay: delay)
             // Cancel and this check both run on the main actor. A cancel lands before the
@@ -283,7 +292,7 @@ struct ImportView: View {
             case .success(let batch):
                 isSaving = true
                 let started = model.start {
-                    await save(batch)
+                    await save(batch, replacing: replaced)
                     isSaving = false
                     isImporting = false
                 }
@@ -299,12 +308,29 @@ struct ImportView: View {
         }
     }
 
-    private func save(_ batch: ImportBatch) async {
+    private func save(_ batch: ImportBatch, replacing replaced: String) async {
         do {
-            try await model.run(.importBatch(batch))
+            try await model.run(.importBatch(batch, replacing: replaced))
+            problem = nil
             imported = batch.entries.count
             model.period = .allTime
             model.tab = .accounts
+        } catch LedgerError.reportingCurrencyChanged {
+            // Another writer changed the default currency while this screen was open. The
+            // model shows the ledger as it is by now, and the next Import starts from that.
+            let now = model.snapshot.reportingCurrency
+            guard now != replaced else {
+                // The file could not be read after the refusal, so the currency is not known.
+                problem = LedgerError.reportingCurrencyChanged.errorDescription
+                return
+            }
+            // A field that only repeated the ledger's currency takes the one it has now. A
+            // currency the file proposed or the user typed stays, for the user to confirm.
+            if preview.proposedReportingCurrency == nil, batch.reportingCurrency == replaced {
+                currency = now
+            }
+            openedCurrency = now
+            problem = "The default currency was changed to \(now) somewhere else while this import was open, so nothing was imported. Check the default currency above, then import again."
         } catch {
             problem = AppModel.describe(error)
         }

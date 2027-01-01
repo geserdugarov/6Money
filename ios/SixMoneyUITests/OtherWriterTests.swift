@@ -395,6 +395,54 @@ final class OtherWriterTests: XCTestCase {
         XCTAssertEqual(other.snapshot.balance(of: wallet), Amount(70000))
     }
 
+    /// 10 is typed as the balance of a euro account in a ledger that reports in dollars.
+    /// Another connection makes the default currency yen and is still writing when Save is
+    /// tapped, so the command fails and the app reads the file. The store then knew the yen,
+    /// and the next Save booked the 10 euros as an adjustment worth 1 600 yen.
+    @MainActor
+    func testTypedBalanceIsNotValuedInAnotherDefaultCurrency() throws {
+        let (scratch, other) = try emptyScratch()
+        let purse = try XCTUnwrap(try other.apply(.createAccount(
+            AccountDraft(name: "Purse", currency: "EUR", icon: "banknote", color: "green")
+        )))
+        try other.apply(.setRate(currency: "EUR", day: LedgerDay.today(), value: try amount("1.1")))
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts"])
+        button(app, "BEGINSWITH", "Purse, 0").tap()
+        app.buttons["account-action-Balance"].tap()
+        let field = app.textFields["Actual balance"]
+        assertExists(field, "The Balance sheet opens")
+        field.typeText(XCUIKeyboardKey.delete.rawValue + "10")
+        XCTAssertEqual(field.value as? String, "10")
+
+        // A rate in yen makes sure a missing rate is not what stops a save below.
+        try other.apply(.setReportingCurrency("JPY"))
+        try other.apply(.setRate(currency: "EUR", day: LedgerDay.today(), value: try amount("160")))
+        let lock = try FileLock(path: try scratchPath(scratch), .write)
+        app.buttons["Save"].tap()
+        // The command waits for the other writer and fails. The app then reads the file.
+        let emptied = app.staticTexts["A currency changed while you were editing. Check the currencies and enter the amount again."]
+        XCTAssertTrue(emptied.waitForExistence(timeout: 30), "The sheet says why the balance is gone")
+        XCTAssertEqual(field.value as? String, "Actual balance", "The field is empty and shows its placeholder")
+        assertExists(app.staticTexts["€"], "The account still reads in euros")
+        keepScreenshot(of: app, named: "balance-default-currency-changed")
+
+        lock.release()
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["Enter a number, such as 1250,50."], "There is no balance to save")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.reportingCurrency, "JPY")
+        XCTAssertTrue(other.snapshot.entries.isEmpty, "Nothing was booked in yen unasked")
+
+        // Typed again under yen, the balance is saved and valued in yen.
+        field.typeText("10")
+        app.buttons["Save"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5), "The sheet closes")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.balance(of: purse), Amount(10))
+        XCTAssertEqual(other.snapshot.entries.first?.reportingAmount, Amount(1600))
+    }
+
     /// A 5 EUR expense has no rate to be valued at, and Save says so. Another connection
     /// then saves the rate. The form checked its draft against the ledger it had on screen
     /// and never read the file, so every further Save gave the same refusal. A subcategory
@@ -780,6 +828,110 @@ final class OtherWriterTests: XCTestCase {
         XCTAssertTrue(app.buttons["Delete entry"].waitForNonExistence(timeout: 5), "The editor closes")
         try other.refresh()
         XCTAssertEqual(other.snapshot.entry(entry)?.note, "first\nsecond")
+    }
+
+    /// The clipboard holds one line break and nothing else, and it is pasted after a note of
+    /// `first`. The text view told a paste from the Return key by a mark it kept for as long
+    /// as its Paste command ran. The edit itself arrived after that, looked like the key,
+    /// and closed the keyboard with nothing pasted.
+    @MainActor
+    func testPastedLineBreakOnItsOwnStaysInTheNote() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, food) = try walletAndFood(in: other)
+        let entry = try XCTUnwrap(try other.apply(.recordEntry(EntryDraft(
+            kind: .expense, day: LedgerDay.today(), accountID: wallet, amount: Amount(5), categoryID: food,
+            note: "first"
+        ))))
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        button(app, "BEGINSWITH", "Expense, Food, Wallet").tap()
+        let note = noteField(app)
+        assertExists(note, "The editor opens")
+        XCTAssertEqual(note.value as? String, "first")
+
+        // The caret goes after the note, and the edit menu pastes there.
+        UIPasteboard.general.string = "\n"
+        let end = note.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+        end.tap()
+        let keyboard = app.keyboards.firstMatch
+        assertExists(keyboard, "The note takes the keyboard")
+        let paste = app.menuItems["Paste"]
+        for _ in 0..<3 where !paste.exists {
+            end.tap()
+            _ = paste.waitForExistence(timeout: 2)
+        }
+        assertExists(paste, "The edit menu offers Paste")
+        paste.tap()
+        let pasted = NSPredicate(format: "value == %@", "first\n")
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [expectation(for: pasted, evaluatedWith: note)], timeout: 5), .completed,
+            "The pasted break is in the note: \((note.value as? String ?? "").debugDescription)"
+        )
+        XCTAssertTrue(keyboard.exists, "A pasted break does not end the note")
+        note.typeText("second")
+        XCTAssertEqual(note.value as? String, "first\nsecond")
+        keepScreenshot(of: app, named: "entry-pasted-line-break")
+
+        // The key on the keyboard still ends the note and adds nothing to it.
+        let done = keyboard.buttons.matching(NSPredicate(format: "label ==[c] %@ OR identifier ==[c] %@", "done", "done")).firstMatch
+        assertExists(done, "The keyboard has its Done key")
+        done.tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "The key closes the keyboard")
+        XCTAssertEqual(note.value as? String, "first\nsecond")
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.buttons["Delete entry"].waitForNonExistence(timeout: 5), "The editor closes")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.entry(entry)?.note, "first\nsecond")
+    }
+
+    /// The import screen opens on an empty ledger that reports in USD. Its file holds one
+    /// transfer and no closing balances, so nothing in it proposes a currency and the field
+    /// starts from the ledger's. Another connection then makes that JPY. Import, with the
+    /// field as it opened, made it USD again, and the transfer it brought kept Settings from
+    /// changing it back.
+    @MainActor
+    func testImportDoesNotPutBackAnEarlierDefaultCurrency() throws {
+        let (scratch, other) = try emptyScratch()
+        XCTAssertEqual(other.snapshot.reportingCurrency, "USD")
+
+        let app = launch(["-scratch", scratch, "-importFile", Fixture.url("legacy-transfers.csv").path])
+        let field = app.textFields["import-currency"]
+        assertExists(field, "The import screen shows the file")
+        XCTAssertEqual(field.value as? String, "USD", "The field starts from the ledger's currency")
+        let importButton = app.buttons["Import"]
+        for _ in 0..<4 where !(importButton.exists && importButton.isHittable) {
+            app.swipeUp()
+        }
+
+        // The other writer is still at work when Import is tapped, so the command fails and
+        // the app reads the file. Its store knows the yen from then on, and only the screen
+        // remembers that its USD came from the ledger as it was.
+        try other.apply(.setReportingCurrency("JPY"))
+        let lock = try FileLock(path: try scratchPath(scratch), .write)
+        importButton.tap()
+        XCTAssertTrue(
+            text(app, startingWith: "The ledger file could not be updated").waitForExistence(timeout: 30),
+            "The import says that the file was busy"
+        )
+        lock.release()
+        XCTAssertEqual(field.value as? String, "USD", "The field is as it opened")
+
+        importButton.tap()
+        let refusal = text(app, startingWith: "The default currency was changed to JPY somewhere else")
+        assertExists(refusal, "The import says why nothing was saved")
+        XCTAssertFalse(app.staticTexts["Imported 1 entries"].exists, "Nothing was imported")
+        XCTAssertEqual(field.value as? String, "JPY", "The field shows the currency the ledger has now")
+        keepScreenshot(of: app, named: "import-default-currency-changed-elsewhere")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.reportingCurrency, "JPY", "The newer currency stands")
+        XCTAssertTrue(other.snapshot.acceptsImport, "The ledger is still empty")
+
+        // Import again, with the yen on screen, goes through under them.
+        importButton.tap()
+        assertExists(app.staticTexts["Imported 1 entries"], "The import reports what it saved")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.reportingCurrency, "JPY")
+        XCTAssertEqual(other.snapshot.entries.count, 1)
     }
 
     /// Another connection raises a 5 USD expense to 18 USD while its editor is open. Saving

@@ -410,8 +410,15 @@ public final class LedgerStore {
             try setReportingCurrency(currency, change)
             return nil
 
-        case .importBatch(let batch):
+        case .importBatch(let batch, let replacing):
             guard snapshot.acceptsImport else { throw LedgerError.ledgerNotEmpty }
+            // The import sets the default currency, and it was prepared under the one the
+            // ledger had then. While the ledger is empty another writer can change it. An
+            // import that started from the earlier currency would put it back unseen, and
+            // with entries in the ledger Settings could no longer correct it.
+            guard (replacing ?? self.snapshot.reportingCurrency) == snapshot.reportingCurrency else {
+                throw LedgerError.reportingCurrencyChanged
+            }
             try batch.validate()
             try commit(batch, change)
             return batch.receiptID

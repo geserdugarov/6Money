@@ -10,6 +10,17 @@ public enum EntryKind: String, Sendable, CaseIterable {
     case expense
     case transfer
     case adjustment
+
+    /// Parses the type field of the legacy export, which names income, an expense or a
+    /// transfer in English or Russian.
+    public init?(legacyCSV token: String) {
+        switch token {
+        case "Income", "Доход": self = .income
+        case "Expense", "Расход": self = .expense
+        case "Transfer", "Перевод": self = .transfer
+        default: return nil
+        }
+    }
 }
 
 /// Why a balance adjustment exists.
@@ -207,5 +218,12 @@ public enum CurrencyCode {
     /// Three to six uppercase ASCII letters, which covers ISO codes and common tickers.
     public static func isValid(_ code: String) -> Bool {
         (3...6).contains(code.utf8.count) && code.utf8.allSatisfy { $0 >= 0x41 && $0 <= 0x5A }
+    }
+
+    /// The code in a currency field of the legacy export, which may be in lowercase. Nil
+    /// when the field holds no code.
+    public static func legacyCSV(_ text: String) -> String? {
+        let code = text.uppercased()
+        return isValid(code) ? code : nil
     }
 }

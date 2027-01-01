@@ -47,11 +47,11 @@ public struct LegacyExport: Sendable {
         case transfer = "Transfer"
 
         init?(token: String) {
-            switch token {
-            case "Income", "Доход": self = .income
-            case "Expense", "Расход": self = .expense
-            case "Transfer", "Перевод": self = .transfer
-            default: return nil
+            switch EntryKind(legacyCSV: token) {
+            case .income: self = .income
+            case .expense: self = .expense
+            case .transfer: self = .transfer
+            case .adjustment, nil: return nil
             }
         }
     }
@@ -206,12 +206,18 @@ public struct LegacyExport: Sendable {
         guard let kind = Kind(token: record[1]) else { return invalid("Unknown type “\(record[1])”") }
         guard !record[2].isEmpty else { return invalid("Missing account") }
         guard !record[3].isEmpty else { return invalid("Missing category or receiving account") }
-        guard let amount = magnitude(record[4]) else { return invalid("Unreadable amount “\(record[4])”") }
-        let currency = record[5].uppercased()
-        guard CurrencyCode.isValid(currency) else { return invalid("Unreadable currency “\(record[5])”") }
-        guard let amount2 = magnitude(record[6]) else { return invalid("Unreadable second amount “\(record[6])”") }
-        let currency2 = record[7].uppercased()
-        guard CurrencyCode.isValid(currency2) else { return invalid("Unreadable second currency “\(record[7])”") }
+        // The type, the amounts and the currencies are read through the ledger's own decoders.
+        // It reads them again from the fields a receipt row keeps, and holds the entry to them.
+        guard let amount = Amount(legacyCSV: record[4]) else { return invalid("Unreadable amount “\(record[4])”") }
+        guard let currency = CurrencyCode.legacyCSV(record[5]) else {
+            return invalid("Unreadable currency “\(record[5])”")
+        }
+        guard let amount2 = Amount(legacyCSV: record[6]) else {
+            return invalid("Unreadable second amount “\(record[6])”")
+        }
+        guard let currency2 = CurrencyCode.legacyCSV(record[7]) else {
+            return invalid("Unreadable second currency “\(record[7])”")
+        }
         // Accounts are told apart by name and currency, so this transfer would put both legs
         // on one account. Either the row is wrong or it names two accounts this version
         // cannot tell apart.
@@ -243,13 +249,5 @@ public struct LegacyExport: Sendable {
         let currency = record[2].uppercased()
         guard CurrencyCode.isValid(currency) else { throw invalid("currency", record[2]) }
         return Closing(ordinal: ordinal, name: record[0], balance: balance, currency: currency)
-    }
-
-    /// An unsigned amount within the accepted bounds.
-    private static func magnitude(_ text: String) -> Amount? {
-        guard !text.hasPrefix("-"), let amount = Amount(text: text), amount.isWithinInputBounds else {
-            return nil
-        }
-        return amount
     }
 }
