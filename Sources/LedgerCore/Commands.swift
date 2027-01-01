@@ -90,16 +90,44 @@ public enum ReplacedQuote: Sendable, Equatable {
     case quote(Rate?, in: String)
 }
 
+/// What an import takes over from: the default currency the ledger had when the import was
+/// prepared, and the quotes in that currency that its preparer knew of.
+///
+/// An import sets the default currency, and it saves its rates as the active quotes of its
+/// balance day, over whichever quote was in effect for each of those currencies by then. It
+/// names both, as a change of the default currency and a rate saved in Settings do.
+public struct ReplacedValuation: Sendable, Equatable {
+    public var reportingCurrency: String
+    /// Quotes in `reportingCurrency`. An import's rate takes over from the listed quote in
+    /// effect on its balance day, or from none when none is listed for its currency by then.
+    public var rates: [Rate]
+
+    public init(reportingCurrency: String, rates: [Rate] = []) {
+        self.reportingCurrency = reportingCurrency
+        self.rates = rates
+    }
+
+    /// The default currency and the quotes of a ledger as a snapshot shows them.
+    public init(_ snapshot: LedgerSnapshot) {
+        self.init(reportingCurrency: snapshot.reportingCurrency, rates: snapshot.rates)
+    }
+
+    /// The listed quote in effect for a currency on a day: the latest dated on or before it.
+    public func quote(for currency: String, on day: LedgerDay) -> Rate? {
+        rates.filter { $0.currency == currency && $0.day <= day }.max { $0.day < $1.day }
+    }
+}
+
 /// Every change to a ledger. The store commits each one in a single transaction.
 ///
-/// A command that replaces or removes a record takes a `revision`: the revision the record had
-/// when its editor, or the row the command was sent from, was filled in from it. Left out, it
-/// is the revision in the store's published snapshot, which is what the caller last saw. A
-/// record saved again since then is left as it is and the command fails, with
+/// A command that replaces, archives or removes a record takes a `revision`: the revision the
+/// record had when its editor, or the row the command was sent from, was filled in from it.
+/// Left out, it is the revision in the store's published snapshot, which is what the caller
+/// last saw. A record saved again since then is left as it is and the command fails, with
 /// `accountChanged`, `categoryChanged` or `entryChanged`. A rate names the quote it takes
 /// over from in the same way, and fails with `rateChanged`. The default currency names the
-/// one it replaces, and fails with `reportingCurrencyChanged`. So does an import, which sets
-/// the default currency too.
+/// one it replaces, and fails with `reportingCurrencyChanged`. An import sets the default
+/// currency and saves rates, and names both in the same ways.
 public enum LedgerCommand: Sendable {
     case createAccount(AccountDraft)
     /// Replaces an account's name, currency, icon and color with a draft. A draft that changes
@@ -107,11 +135,16 @@ public enum LedgerCommand: Sendable {
     /// those back over a newer rename or change of currency.
     case updateAccount(UUID, AccountDraft, revision: Int? = nil)
     case setDefaultAccount(UUID)
-    case setAccountArchived(UUID, Bool)
+    /// Archives or restores an account. Archiving clears its star. The button that sends
+    /// this was drawn from one revision of the account, and the command names it: an
+    /// account that another writer has starred or restored since is not archived, with its
+    /// new star cleared, by an editor that still showed it as it was.
+    case setAccountArchived(UUID, Bool, revision: Int? = nil)
     case createCategory(CategoryDraft)
     /// Replaces a category's name, icon and color with a draft, like `updateAccount`.
     case updateCategory(UUID, CategoryDraft, revision: Int? = nil)
-    case setCategoryArchived(UUID, Bool)
+    /// Archives or restores a category, which names its revision like `setAccountArchived`.
+    case setCategoryArchived(UUID, Bool, revision: Int? = nil)
     case recordEntry(EntryDraft)
     /// Replaces an entry with a draft. A draft that changes only the note repeats the amount
     /// its editor loaded, and would otherwise put that back with it.
@@ -132,14 +165,25 @@ public enum LedgerCommand: Sendable {
     /// command is refused: a field saved as it opened would put the earlier currency back,
     /// and the quotes entered in it with it.
     case setReportingCurrency(String, replacing: String? = nil)
-    /// Fills an empty ledger from a file and makes the batch's currency the default one.
-    /// `replacing` is the default currency the import was prepared under: the one its screen
-    /// started from and showed beside its own. Left out, it is the one in the store's
-    /// published snapshot. When another writer has changed the currency since, the command
-    /// is refused like a change of the default currency: a screen that took its currency
-    /// from the ledger would put the earlier one back, and the imported entries would then
-    /// keep it from being corrected.
-    case importBatch(ImportBatch, replacing: String? = nil)
+    /// Fills an empty ledger from a file, makes the batch's currency the default one, and
+    /// saves the batch's rates as the quotes of its balance day.
+    ///
+    /// `replacing` names the default currency the import was prepared under, the one its
+    /// screen started from and showed beside its own, and the quotes its preparer knew of.
+    /// Left out, both are the ones in the store's published snapshot. When another writer
+    /// has changed the currency since, the command is refused like a change of the default
+    /// currency: a screen that took its currency from the ledger would put the earlier one
+    /// back, and the imported entries would then keep it from being corrected.
+    ///
+    /// A ledger with no accounts still takes a rate, and stays empty enough for an import.
+    /// When the quote in effect on the balance day for one of the batch's currencies is not
+    /// the one named, the command is refused with `rateChanged`, like a rate saved over a
+    /// quote its editor never showed: the batch's rate would replace it unseen. That holds
+    /// for an import into the ledger's own default currency. Quotes that wait under another
+    /// currency are in no snapshot, so nobody can name them. An import into that currency
+    /// would bring them back and replace the one on its day, and is refused with
+    /// `ledgerNotEmpty`.
+    case importBatch(ImportBatch, replacing: ReplacedValuation? = nil)
     case deleteAllData
 }
 
@@ -170,12 +214,14 @@ public enum LedgerError: Error, Equatable, Sendable {
     /// The entry was saved again after the draft that would replace it was started, or after
     /// it was shown where the delete was sent from.
     case entryChanged
-    /// The account was saved again after the draft that would replace it was started.
+    /// The account was saved again after the draft that would replace it was started, or
+    /// after it was shown where its archive action was sent from.
     case accountChanged
-    /// The category was saved again after the draft that would replace it was started.
+    /// The category was saved again after the draft that would replace it was started, or
+    /// after it was shown where its archive action was sent from.
     case categoryChanged
     /// The quote in effect was saved again after the rate that would take over from it was
-    /// started.
+    /// started, or is not the one an import names for a rate of its own.
     case rateChanged
     /// The default currency was changed after the editor or the import that would replace
     /// it was opened.

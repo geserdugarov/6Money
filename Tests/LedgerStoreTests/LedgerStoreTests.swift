@@ -1695,6 +1695,76 @@ final class FirstFailure: @unchecked Sendable {
         #expect(merged.category(category)?.color == "red")
     }
 
+    /// An account editor shows Tin without a star, and another connection stars it. Archive,
+    /// from the editor as it was, checked only that the account was there: Tin was archived
+    /// and its new star cleared with it, and the ledger was left with no default account.
+    /// A category was archived and restored from a stale editor in the same way.
+    @Test func staleArchiveLeavesANewerAccountOrCategoryAsItIs() throws {
+        let ledger = try TemporaryLedger()
+        let editor = try ledger.open()
+        let envelope = try addAccount(editor, "Envelope", "USD")
+        let tin = try addAccount(editor, "Tin", "USD")
+        let books = try addCategory(editor, .expense, "Books")
+        // What the two editors show from the moment they open.
+        let shownTin = try #require(editor.snapshot.account(tin))
+        let shownBooks = try #require(editor.snapshot.category(books))
+        #expect(!shownTin.isDefault)
+
+        let other = try ledger.open()
+        try other.apply(.setDefaultAccount(tin))
+        try other.apply(.updateCategory(books, CategoryDraft(kind: .expense, name: "Reading", icon: "book", color: "blue")))
+        let saved = try other.changeSequence()
+
+        // The store has not read the change, and names the revisions it last published.
+        #expect(throws: LedgerError.accountChanged) { try editor.apply(.setAccountArchived(tin, true)) }
+        #expect(throws: LedgerError.categoryChanged) { try editor.apply(.setCategoryArchived(books, true)) }
+        // A command about something else brings it up to date. The editors still show the
+        // first revisions, and only what they name tells that.
+        _ = try addCategory(editor, .income, "Pay")
+        #expect(editor.snapshot.account(tin)?.isDefault == true)
+        #expect(throws: LedgerError.accountChanged) {
+            try editor.apply(.setAccountArchived(tin, true, revision: shownTin.revision))
+        }
+        #expect(throws: LedgerError.categoryChanged) {
+            try editor.apply(.setCategoryArchived(books, true, revision: shownBooks.revision))
+        }
+        #expect(throws: LedgerError.accountChanged) { try editor.apply(.setAccountArchived(tin, true, revision: 99)) }
+        #expect(try other.changeSequence() == saved + 1)
+        var kept = try ledger.open().snapshot
+        #expect(kept.defaultAccount?.id == tin, "The newer star stands")
+        #expect(kept.account(tin)?.isArchived == false)
+        #expect(kept.category(books)?.isArchived == false)
+        // Moving the star changed the account it left as well, so a screen that still shows
+        // Envelope with the star does not archive it as the default account either.
+        #expect(throws: LedgerError.accountChanged) { try editor.apply(.setAccountArchived(envelope, true, revision: 1)) }
+
+        // From the records as they are, the same actions go through. Archiving the starred
+        // account clears the star, as it says.
+        try editor.apply(.setAccountArchived(tin, true, revision: try #require(kept.account(tin)).revision))
+        try editor.apply(.setCategoryArchived(books, true, revision: try #require(kept.category(books)).revision))
+        kept = try ledger.open().snapshot
+        #expect(kept.account(tin)?.isArchived == true)
+        #expect(kept.defaultAccount == nil)
+        #expect(kept.category(books)?.isArchived == true)
+        #expect(kept.category(books)?.name == "Reading")
+
+        // Restoring names a revision in the same way.
+        let archivedTin = try #require(kept.account(tin)).revision
+        let archivedBooks = try #require(kept.category(books)).revision
+        try other.refresh()
+        try other.apply(.updateAccount(tin, AccountDraft(name: "Old tin", currency: "USD", icon: "banknote", color: "green")))
+        try other.apply(.setCategoryArchived(books, false))
+        #expect(throws: LedgerError.accountChanged) {
+            try editor.apply(.setAccountArchived(tin, false, revision: archivedTin))
+        }
+        #expect(throws: LedgerError.categoryChanged) {
+            try editor.apply(.setCategoryArchived(books, true, revision: archivedBooks))
+        }
+        kept = try ledger.open().snapshot
+        #expect(kept.account(tin)?.isArchived == true)
+        #expect(kept.category(books)?.isArchived == false)
+    }
+
     /// Another writer archives a subcategory while a new expense form still holds it. The
     /// ledger checked the category's kind and not its archive state, and filed the expense
     /// under a category that no picker shows.
@@ -1783,14 +1853,15 @@ final class FirstFailure: @unchecked Sendable {
             reportingAmount: amount("-4"), receiptID: receiptID, sourceOrdinal: 1
         )
         // Each row keeps its source, whose first field is the date its day was read from.
-        // The applied row also states the 4 USD its entry moves. A skipped one has no
-        // readable amount.
+        // The applied row also states the 4 USD its entry moves, and carries the fingerprint
+        // of its fields. A skipped one has no readable amount, and so no fingerprint.
         func row(_ ordinal: Int, _ date: String, entry: UUID? = nil) -> ReceiptRow {
-            ReceiptRow(
-                id: UUID(), ordinal: ordinal, day: LedgerDay(legacyCSV: date), fingerprint: nil,
+            let source = [date, "Expense", "Tin", "Books", entry == nil ? "abc" : "4", "USD", "4", "USD", "", ""]
+            return ReceiptRow(
+                id: UUID(), ordinal: ordinal, day: LedgerDay(legacyCSV: date),
+                fingerprint: try? LegacyRecord.decode(source).get().fingerprint,
                 outcome: entry == nil ? .skippedWithError : .applied, entryID: entry,
-                source: [date, "Expense", "Tin", "Books", entry == nil ? "abc" : "4", "USD", "4", "USD", "", ""],
-                error: entry == nil ? "Unreadable amount" : nil
+                source: source, error: entry == nil ? "Unreadable amount" : nil
             )
         }
         let batch = ImportBatch(

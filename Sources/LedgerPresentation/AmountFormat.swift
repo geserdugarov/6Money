@@ -73,15 +73,36 @@ public enum AmountFormat {
 }
 
 extension Amount {
-    /// Reads what a person types into a number field: digits with a comma or a point,
-    /// either minus sign, and any spaces between digit groups.
+    /// Reads what a person types or pastes into a number field: digits with a comma or a
+    /// point, either minus sign, and a space between digit groups.
+    ///
+    /// A space is taken only where a grouped number has one: before each full group of
+    /// three digits in the whole part, as in `2 507 318,60`. Anywhere else it sets two
+    /// numbers apart, and taking it out would join them into an amount nobody entered:
+    /// `1,25` and `9` pasted on two lines were saved as a rate of 1,259. A line break or a
+    /// tab is never a group separator. Space around the number is not part of it.
     public init?(typed text: String) {
-        let cleaned = text
-            .replacingOccurrences(of: ",", with: ".")
-            .filter { !$0.isWhitespace && $0 != "\u{202F}" && $0 != "\u{00A0}" }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\u{2212}", with: "-")
-        self.init(text: cleaned)
+        let negative = trimmed.hasPrefix("-")
+        let parts = trimmed.dropFirst(negative ? 1 : 0)
+            .split(omittingEmptySubsequences: false) { $0 == "," || $0 == "." }
+        // The whole part in its groups. Ungrouped, it is one group of any length.
+        let groups = parts[0].split(omittingEmptySubsequences: false, whereSeparator: Amount.groupSeparators.contains)
+        if groups.count > 1 {
+            guard (1...3).contains(groups[0].count), groups.dropFirst().allSatisfy({ $0.count == 3 }) else {
+                return nil
+            }
+        }
+        // What is left goes through the one grammar every amount is read by. It refuses a
+        // space that is still there, as in the fraction, and a second separator.
+        let fraction = parts.dropFirst().map { "." + $0 }.joined()
+        self.init(text: (negative ? "-" : "") + groups.joined() + fraction)
     }
+
+    /// The spaces a grouped number is written with: the plain one, the no-break space this
+    /// app shows, and the narrow ones other apps use.
+    private static let groupSeparators: Set<Character> = [" ", "\u{00A0}", "\u{202F}", "\u{2009}"]
 }
 
 public enum CurrencySymbol {

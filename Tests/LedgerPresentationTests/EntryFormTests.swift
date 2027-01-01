@@ -763,6 +763,105 @@ private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
         #expect(try snapshot.resolve(moved, replacing: stored).postings.map(\.amount.text) == ["-9", "9"])
     }
 
+    /// An imported transfer sends 10 from the first jar and 9 arrive in the second. Chosen as
+    /// the source, the second jar sends the 9 and the first receives the 10. By way of the
+    /// third jar the same transfer came out as 10 sent and 9 received: the 9 was out of
+    /// sight while the accounts were turned around, and came back on the receiving side.
+    @Test func splitTransferAmountsStayWithTheirAccountsByWayOfAThirdOne() throws {
+        let jars = Jars()
+        let snapshot = jars.snapshot
+        let stored = try #require(snapshot.entry(jars.splitTransferID))
+        func amounts(_ form: EntryForm) -> [String?] {
+            [form.amount.value?.text, form.counterAmount.value?.text]
+        }
+        func opened() -> EntryForm {
+            EntryForm(editing: stored, in: snapshot)
+        }
+        /// The form ends on the stored transfer turned around, with each jar's own amount.
+        func expectReversed(_ form: EntryForm, _ sent: String = "9", _ received: String = "10") throws {
+            #expect(form.accountID == jars.second.id)
+            #expect(form.counterAccountID == jars.first.id)
+            #expect(form.needsCounterAmount(in: snapshot))
+            #expect(amounts(form) == [sent, received])
+            let postings = try snapshot.resolve(try form.draft(in: snapshot), replacing: stored).postings
+            #expect(postings == [
+                Posting(accountID: jars.second.id, amount: amount("-" + sent)),
+                Posting(accountID: jars.first.id, amount: amount(received)),
+            ])
+        }
+
+        // In one step.
+        var direct = opened()
+        direct.choose(account: jars.second.id, in: snapshot)
+        try expectReversed(direct)
+
+        // The third jar as the source, then the second, then the first to receive.
+        var around = opened()
+        around.choose(account: jars.third.id, in: snapshot)
+        #expect(!around.needsCounterAmount(in: snapshot))
+        #expect(around.amount.value?.text == "10")
+        around.choose(account: jars.second.id, in: snapshot)
+        #expect(around.accountID == jars.second.id)
+        #expect(around.counterAccountID == jars.third.id)
+        around.choose(counterAccount: jars.first.id, in: snapshot)
+        try expectReversed(around)
+        // Turned around once more, it is the stored transfer.
+        around.swapAccounts(in: snapshot)
+        #expect(amounts(around) == ["10", "9"])
+        #expect(try snapshot.resolve(try around.draft(in: snapshot), replacing: stored).postings == stored.postings)
+
+        // The third jar to receive, the transfer turned around there, then the second as
+        // the source.
+        var across = opened()
+        across.choose(counterAccount: jars.third.id, in: snapshot)
+        across.swapAccounts(in: snapshot)
+        #expect(across.accountID == jars.third.id)
+        across.choose(account: jars.second.id, in: snapshot)
+        try expectReversed(across)
+
+        // The third jar on each side in turn.
+        var twice = opened()
+        twice.choose(account: jars.third.id, in: snapshot)
+        twice.choose(counterAccount: jars.first.id, in: snapshot)
+        #expect(!twice.needsCounterAmount(in: snapshot))
+        twice.choose(account: jars.second.id, in: snapshot)
+        try expectReversed(twice)
+
+        // The first jar picked to receive: the second is the first other account, and takes
+        // its place as the source.
+        var picked = opened()
+        picked.choose(counterAccount: jars.first.id, in: snapshot)
+        try expectReversed(picked)
+
+        // Sent from the third jar and then from the first again, nothing was turned around.
+        var back = opened()
+        back.choose(account: jars.third.id, in: snapshot)
+        back.choose(account: jars.first.id, in: snapshot)
+        #expect(amounts(back) == ["10", "9"])
+        #expect(try snapshot.resolve(try back.draft(in: snapshot), replacing: stored).postings == stored.postings)
+
+        // An amount typed for one jar stays with that jar too: 12 from the first, 9 into
+        // the second.
+        var retyped = opened()
+        retyped.press(.clear, in: snapshot)
+        retyped.press(.digit(1), in: snapshot)
+        retyped.press(.digit(2), in: snapshot)
+        #expect(amounts(retyped) == ["12", "9"])
+        retyped.choose(account: jars.third.id, in: snapshot)
+        retyped.choose(account: jars.second.id, in: snapshot)
+        retyped.choose(counterAccount: jars.first.id, in: snapshot)
+        try expectReversed(retyped, "9", "12")
+
+        // An amount typed while one is shown replaces both, as before.
+        var single = opened()
+        single.choose(account: jars.third.id, in: snapshot)
+        single.press(.clear, in: snapshot)
+        single.press(.digit(7), in: snapshot)
+        single.choose(account: jars.second.id, in: snapshot)
+        single.choose(counterAccount: jars.first.id, in: snapshot)
+        #expect(amounts(single) == ["7", "7"])
+    }
+
     @Test func pickerChoiceKeepsTransferAccountsDistinct() throws {
         let snapshot = sample.snapshot
         // The Transactions tab starts on the starred account. Choosing it as the destination

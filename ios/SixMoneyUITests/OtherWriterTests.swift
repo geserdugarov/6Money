@@ -106,6 +106,13 @@ final class OtherWriterTests: XCTestCase {
     }
 
     @MainActor
+    private func scroll(_ app: XCUIApplication, to element: XCUIElement) {
+        for _ in 0..<4 where !(element.exists && element.isHittable) {
+            app.swipeUp()
+        }
+    }
+
+    @MainActor
     private func noteField(_ app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: "entry-note").firstMatch
     }
@@ -578,6 +585,169 @@ final class OtherWriterTests: XCTestCase {
         XCTAssertEqual(other.snapshot.reportingCurrency, "EUR")
     }
 
+    /// The rate form opens on the euro under dollars, and another connection makes the euro
+    /// the default currency. The refused Save filled the form in again as euros per euro,
+    /// and every Save after that said that EUR is not a currency code.
+    @MainActor
+    func testRateEditorHasNothingToSaveOnceItsCurrencyIsTheDefault() throws {
+        let (scratch, other) = try emptyScratch()
+        for (name, currency) in [("Pocket", "EUR"), ("Envelope", "USD")] {
+            try other.apply(.createAccount(AccountDraft(name: name, currency: currency, icon: "banknote", color: "green")))
+        }
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts", "-show", "settings"])
+        let rates = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Exchange rates")).firstMatch
+        assertExists(rates, "Settings opens")
+        rates.tap()
+        let row = button(app, "BEGINSWITH", "1 EUR")
+        assertExists(row, "The euro is listed")
+        row.tap()
+        let field = app.textFields.firstMatch
+        assertExists(field, "The rate form opens")
+        field.typeText("1,25")
+
+        try other.apply(.setReportingCurrency("EUR"))
+        app.buttons["Save"].tap()
+        // The whole sentence is longer than a query by identifier may be.
+        let notice = text(app, startingWith: "EUR is now the default currency, which needs no rate.")
+        assertExists(notice, "The form says that its currency needs no rate")
+        XCTAssertTrue(notice.label.hasSuffix("Nothing was saved."), notice.label)
+        XCTAssertFalse(app.buttons["Save"].exists, "Nothing is left to save")
+        XCTAssertFalse(field.exists, "No rate of the euro in itself is asked for")
+        XCTAssertFalse(text(app, startingWith: "EUR is not a currency code").exists)
+        keepScreenshot(of: app, named: "rate-editor-currency-became-default")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.reportingCurrency, "EUR", "The newer currency stands")
+        XCTAssertTrue(other.snapshot.rates.isEmpty, "No rate was saved")
+
+        // The list under the form asks for the dollar by now, which is foreign under euros.
+        app.buttons["Close"].tap()
+        assertExists(button(app, "BEGINSWITH", "1 USD"), "The dollar takes a rate now")
+        XCTAssertFalse(button(app, "BEGINSWITH", "1 EUR").exists, "The euro takes none")
+    }
+
+    /// The currency field shows USD, and EUR is typed over it. Another connection records
+    /// the ledger's first expense, so Save is refused. The field was then turned off with
+    /// the refused EUR still in it, as if that were the currency the ledger keeps.
+    @MainActor
+    func testCurrencyFieldShowsTheKeptCurrencyOnceTheLedgerHasEntries() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, food) = try walletAndFood(in: other)
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts", "-show", "settings"])
+        let row = button(app, "BEGINSWITH", "Default currency")
+        assertExists(row, "Settings opens")
+        row.tap()
+        let field = app.textFields.firstMatch
+        assertExists(field, "The currency field opens")
+        XCTAssertEqual(field.value as? String, "USD")
+        field.tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3) + "EUR")
+        XCTAssertEqual(field.value as? String, "EUR")
+
+        try other.apply(.recordEntry(
+            EntryDraft(kind: .expense, day: LedgerDay.today(), accountID: wallet, amount: Amount(5), categoryID: food)
+        ))
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["This needs an empty ledger. Delete the data first."], "The field says why nothing was saved")
+        XCTAssertEqual(field.value as? String, "USD", "The field shows the currency the ledger keeps")
+        XCTAssertFalse(field.isEnabled, "The currency can no longer change")
+        XCTAssertFalse(app.buttons["Save"].isEnabled)
+        keepScreenshot(of: app, named: "default-currency-locked-elsewhere")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.reportingCurrency, "USD")
+    }
+
+    /// The account editor shows Pocket without the star, and another connection makes it
+    /// the default account. Archive, from the editor as it was, archived Pocket and cleared
+    /// the star it had just been given. Restore in the list, and Archive in a category
+    /// editor, acted on a record that had been saved again in the same way.
+    @MainActor
+    func testArchiveAndRestoreKeepWhatAnotherWriterSaved() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, food) = try walletAndFood(in: other)
+        let pocket = try XCTUnwrap(try other.apply(.createAccount(
+            AccountDraft(name: "Pocket", currency: "USD", icon: "banknote", color: "sky")
+        )))
+        XCTAssertEqual(other.snapshot.defaultAccount?.id, wallet)
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts"])
+        button(app, "BEGINSWITH", "Pocket, ").tap()
+        app.buttons["account-action-Edit"].tap()
+        assertExists(app.textFields["Name"], "The account form opens")
+        let archive = app.buttons["Archive account"]
+        scroll(app, to: archive)
+        assertExists(app.buttons["Make default account"], "The editor shows Pocket without the star")
+        try other.apply(.setDefaultAccount(pocket))
+        archive.tap()
+        assertExists(
+            text(app, startingWith: "This account was changed somewhere else"), "The editor says why nothing was archived"
+        )
+        XCTAssertFalse(app.buttons["Make default account"].exists, "The editor shows that Pocket has the star now")
+        keepScreenshot(of: app, named: "account-archive-changed-elsewhere")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.defaultAccount?.id, pocket, "The newer star stands")
+        XCTAssertEqual(other.snapshot.account(pocket)?.isArchived, false, "Pocket was not archived")
+        // Archive again, for the account as the editor shows it now.
+        archive.tap()
+        XCTAssertTrue(archive.waitForNonExistence(timeout: 5), "The editor closes")
+        // The account's sheet is still up under the editor. A tap above it closes it.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+        assertExists(app.buttons["Archived (1)"], "The archived account moves out of the list")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.account(pocket)?.isArchived, true)
+        XCTAssertNil(other.snapshot.defaultAccount, "Archiving the starred account clears the star, as it says")
+
+        // The list offers to restore Pocket, and another connection renames it meanwhile.
+        app.buttons["Archived (1)"].tap()
+        assertExists(app.buttons["Restore Pocket"], "The archived account is listed")
+        try other.apply(.updateAccount(
+            pocket, AccountDraft(name: "Old pocket", currency: "USD", icon: "banknote", color: "sky")
+        ))
+        app.buttons["Restore Pocket"].tap()
+        assertExists(app.alerts["That did not work"], "The list says that nothing was restored")
+        XCTAssertTrue(
+            text(app.alerts.firstMatch, startingWith: "This account was changed somewhere else").exists,
+            "The alert says why"
+        )
+        app.alerts.buttons["OK"].tap()
+        assertExists(app.buttons["Restore Old pocket"], "The row shows the account as it is now")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.account(pocket)?.isArchived, true, "Pocket stays archived")
+        app.buttons["Restore Old pocket"].tap()
+        assertExists(button(app, "BEGINSWITH", "Old pocket, "), "The account is back in the list")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.account(pocket)?.isArchived, false)
+
+        // The category editor, opened on Food before it is renamed elsewhere.
+        app.buttons["Settings"].tap()
+        // The tab bar under the sheet has a Categories button too.
+        let link = app.buttons.matching(NSPredicate(format: "label == %@", "Categories")).allElementsBoundByIndex
+            .first { $0.isHittable }
+        try XCTUnwrap(link, "Settings lists the categories").tap()
+        assertExists(button(app, "BEGINSWITH", "Food"), "The category is listed")
+        button(app, "BEGINSWITH", "Food").tap()
+        let name = app.textFields["Name"]
+        assertExists(name, "The category form opens")
+        XCTAssertEqual(name.value as? String, "Food")
+        let archiveCategory = app.buttons["Archive category"]
+        scroll(app, to: archiveCategory)
+        try other.apply(.updateCategory(food, CategoryDraft(kind: .expense, name: "Groceries", icon: "cart", color: "sky")))
+        archiveCategory.tap()
+        assertExists(
+            text(app, startingWith: "This category was changed somewhere else"), "The editor says why nothing was archived"
+        )
+        keepScreenshot(of: app, named: "category-archive-changed-elsewhere")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.category(food)?.isArchived, false, "The renamed category was not archived")
+        XCTAssertEqual(other.snapshot.category(food)?.name, "Groceries")
+        archiveCategory.tap()
+        XCTAssertTrue(archiveCategory.waitForNonExistence(timeout: 5), "The editor closes")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.category(food)?.isArchived, true)
+        XCTAssertEqual(other.snapshot.category(food)?.name, "Groceries", "The rename stands")
+    }
+
     /// A transfer ran from an archived account to an active one, both named Pocket in USD.
     /// Both cards of its editor read `Pocket`, and choosing the active one as the source
     /// reversed the transfer with nothing on screen changing.
@@ -932,6 +1102,45 @@ final class OtherWriterTests: XCTestCase {
         try other.refresh()
         XCTAssertEqual(other.snapshot.reportingCurrency, "JPY")
         XCTAssertEqual(other.snapshot.entries.count, 1)
+    }
+
+    /// The import screen asks for a euro rate and shows none that the ledger holds. Another
+    /// connection saves 2 for the balance day while the screen is open, and Import replaced
+    /// it with the 1,25 typed here: an empty ledger still takes a rate, and nobody had seen
+    /// the 2.
+    @MainActor
+    func testImportDoesNotReplaceARateSavedElsewhereUnseen() throws {
+        let (scratch, other) = try emptyScratch()
+        let cutoff = try XCTUnwrap(LedgerDay(iso: "2024-03-02"))
+
+        let app = launch(["-scratch", scratch, "-importFile", Fixture.url("legacy-ledger.csv").path])
+        let rate = app.textFields["import-rate-EUR"]
+        assertExists(rate, "A rate is asked for the foreign currency")
+        rate.tap()
+        rate.typeText("1.25")
+        let importButton = app.buttons["Import"]
+        scroll(app, to: importButton)
+        assertExists(app.staticTexts["Total on 2 March 2024, 17,50\(gap)$"], "The file's latest day is the balance day")
+
+        try other.apply(.setRate(currency: "EUR", day: cutoff, value: Amount(2)))
+        XCTAssertTrue(other.snapshot.acceptsImport, "A rate alone leaves the ledger empty")
+        importButton.tap()
+        let refusal = text(app, startingWith: "The ledger already holds a rate saved somewhere else: 1 EUR = 2\(gap)$ from 2 March 2024.")
+        assertExists(refusal, "The import names the rate it would replace")
+        XCTAssertTrue(refusal.label.hasSuffix("so nothing was imported yet. Check the rates, then import again."), refusal.label)
+        XCTAssertFalse(app.staticTexts["Imported 4 entries"].exists, "Nothing was imported")
+        XCTAssertEqual(rate.value as? String, "1.25", "The typed rate stays, to be confirmed")
+        keepScreenshot(of: app, named: "import-rate-saved-elsewhere")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.rate(for: "EUR", on: cutoff), Amount(2), "The newer rate stands")
+        XCTAssertTrue(other.snapshot.acceptsImport, "The ledger is still empty")
+
+        // Import again, with the ledger's rate named on screen, replaces it.
+        importButton.tap()
+        assertExists(app.staticTexts["Imported 4 entries"], "The import reports what it saved")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.rate(for: "EUR", on: cutoff), try amount("1.25"))
+        XCTAssertEqual(other.snapshot.entries.count, 4)
     }
 
     /// Another connection raises a 5 USD expense to 18 USD while its editor is open. Saving

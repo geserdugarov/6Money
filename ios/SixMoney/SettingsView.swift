@@ -192,6 +192,13 @@ struct CurrencySettingView: View {
             show(model.snapshot.reportingCurrency)
             problem = LedgerError.reportingCurrencyChanged.errorDescription
         } catch {
+            // The ledger refuses a new currency once it has a movement, and another writer
+            // can record the first one while this field is open. The model shows the ledger
+            // as it is by now, and the field is turned off by it. Left as typed, it showed
+            // the refused EUR as the default currency of a ledger that keeps its USD.
+            if !model.snapshot.hasNoMovements {
+                show(model.snapshot.reportingCurrency)
+            }
             problem = AppModel.describe(error)
         }
     }
@@ -269,40 +276,51 @@ struct RateEditView: View {
         let reporting = form?.reportingCurrency ?? model.snapshot.reportingCurrency
         // The form keeps the day it opened on. After midnight that is no longer today.
         let effect = form?.effectText(today: model.today) ?? ""
+        // The form's currency can become the default one while it is open. There is then
+        // no rate to enter, and the form says so in place of its field and of Save.
+        let settled = form.map { !$0.takesQuote(in: model.snapshot) } ?? false
         NavigationStack {
             Form {
-                Section {
-                    HStack {
-                        Text("1 \(editor.currency) =")
-                        TextField("0", text: Binding(get: { form?.text ?? "" }, set: { form?.text = $0 }))
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                            .focused($focused)
-                        Text(reporting).foregroundStyle(.secondary)
+                if let form, settled {
+                    Section {
+                        Text(form.noQuoteText)
                     }
-                } footer: {
-                    Text(problem ?? effect)
-                        .foregroundStyle(problem == nil ? Color.secondary : Theme.expense)
+                } else {
+                    Section {
+                        HStack {
+                            Text("1 \(editor.currency) =")
+                            TextField("0", text: Binding(get: { form?.text ?? "" }, set: { form?.text = $0 }))
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                                .focused($focused)
+                            Text(reporting).foregroundStyle(.secondary)
+                        }
+                    } footer: {
+                        Text(problem ?? effect)
+                            .foregroundStyle(problem == nil ? Color.secondary : Theme.expense)
+                    }
                 }
             }
             .navigationTitle("\(editor.currency) rate")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(settled ? "Close" : "Cancel") { dismiss() }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        // The command is the field as it is at the tap.
-                        guard let command = form?.command else {
-                            problem = "Enter a number, such as 1,25."
-                            return
-                        }
-                        model.start {
-                            // The keyboard is away until the ledger has answered, and comes
-                            // back if the form stays open.
-                            if await !save(command) {
-                                focused = true
+                if !settled {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") {
+                            // The command is the field as it is at the tap.
+                            guard let command = form?.command else {
+                                problem = "Enter a number, such as 1,25."
+                                return
+                            }
+                            model.start {
+                                // The keyboard is away until the ledger has answered, and
+                                // comes back if the form stays open on its field.
+                                if await !save(command) {
+                                    focused = true
+                                }
                             }
                         }
                     }
@@ -320,15 +338,24 @@ struct RateEditView: View {
         .waitsForLedger()
     }
 
-    /// Returns true when the rate was saved and the form is closing.
+    /// Returns true when the field is done with: the rate was saved and the form is closing,
+    /// or its currency takes no rate any more.
     private func save(_ command: LedgerCommand) async -> Bool {
         do {
             try await model.run(command)
             dismiss()
             return true
         } catch LedgerError.currencyChanged {
-            // The model shows the ledger as it is by now. The next rate is entered in its
-            // default currency, over the quote it holds there.
+            // The model shows the ledger as it is by now. When the default currency it has
+            // is this form's own, no rate is left to enter: the form says that where its
+            // field was and only closes. Filled in again, it would ask for a rate of the
+            // currency in itself, which the ledger refuses on every Save.
+            if let form, !form.takesQuote(in: model.snapshot) {
+                problem = nil
+                return true
+            }
+            // The next rate is entered in the ledger's default currency, over the quote it
+            // holds there.
             form?.reload(from: model.snapshot)
             form?.text = ""
             problem = LedgerError.currencyChanged.errorDescription

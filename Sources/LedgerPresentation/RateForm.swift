@@ -38,6 +38,23 @@ public struct RateForm: Sendable, Equatable {
         self = RateForm(currency: currency, day: day, snapshot: snapshot)
     }
 
+    /// False once the currency this form quotes is the ledger's default one.
+    ///
+    /// The list of rates offers foreign currencies only. While the ledger has no movements
+    /// another writer can make this form's currency the default one, and it is then worth
+    /// one of itself: it has no quote, and the ledger takes none for it. Filled in again
+    /// from such a ledger, the form asked for euros per euro, and every Save was refused
+    /// with a message that EUR is not a currency code. The screen shows `noQuoteText` in
+    /// place of the field instead, and has nothing left to save.
+    public func takesQuote(in snapshot: LedgerSnapshot) -> Bool {
+        currency != snapshot.reportingCurrency
+    }
+
+    /// What the form says once its currency takes no quote.
+    public var noQuoteText: String {
+        "\(currency) is now the default currency, which needs no rate. Nothing was saved."
+    }
+
     /// The command for Save, or nil while the field holds no number.
     public var command: LedgerCommand? {
         Amount(typed: text).map {

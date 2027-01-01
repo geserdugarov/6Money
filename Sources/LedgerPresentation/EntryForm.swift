@@ -263,6 +263,12 @@ public struct EntryForm: Sendable, Equatable {
     /// changed this one, the digits are not carried over: 5 USD never becomes 5 JPY.
     private var amountCurrency: String?
     private var counterAmountCurrency: String?
+    /// The account `counterAmount` was stored for or last shown beside. While a transfer
+    /// shows one amount, a choice of account can turn it around with the other amount out
+    /// of sight, and that amount is then what its own account sends. An imported transfer
+    /// of 10 from A that arrives as 9 on B, sent from C, then from B, then to A, came back
+    /// as 10 sent and 9 received, where reversing it in one step sends 9 and receives 10.
+    private var counterAmountAccountID: UUID?
     /// The default currency when the amount was typed or stored. Income, an expense and an
     /// adjustment are valued in it as they are saved. When another writer changes it, the
     /// amount was entered for a valuation that no longer applies and is not carried over. A
@@ -291,6 +297,7 @@ public struct EntryForm: Sendable, Equatable {
         keepAccountsDistinct(in: snapshot)
         amountCurrency = currency(in: snapshot)
         counterAmountCurrency = counterCurrency(in: snapshot)
+        counterAmountAccountID = self.counterAccountID
     }
 
     /// An existing entry opened for editing, with its amounts in the currencies its accounts
@@ -310,6 +317,7 @@ public struct EntryForm: Sendable, Equatable {
         adjustmentAmount = entry.kind == .adjustment ? entry.postings[0].amount : nil
         amountCurrency = currency(in: snapshot)
         counterAmountCurrency = counterCurrency(in: snapshot)
+        counterAmountAccountID = counterAccountID
     }
 
     public var isNew: Bool { entryID == nil }
@@ -366,6 +374,7 @@ public struct EntryForm: Sendable, Equatable {
         counterAccountID = nil
         counterAmount = Keypad()
         counterAmountCurrency = nil
+        counterAmountAccountID = nil
         activeField = .amount
     }
 
@@ -397,6 +406,27 @@ public struct EntryForm: Sendable, Equatable {
             return nil
         }
         return (amount, currency)
+    }
+
+    /// Puts the two amounts of a transfer within one currency on their own accounts, after a
+    /// choice of account that left both fields showing.
+    ///
+    /// `counterAmount` is the received amount only while its own account receives. A
+    /// choice of account can leave that account as the source: the transfer was turned
+    /// around while it showed one amount, or the account that sent was picked to receive
+    /// and the other one took its place. The two amounts then change places, as they do
+    /// when the accounts are swapped in one step. Each account keeps the amount it had,
+    /// a typed one as well. An amount held for an account that is no longer in the
+    /// transfer is not moved. Between two currencies both fields show all along, and the
+    /// amounts are swapped or emptied where the accounts change.
+    private mutating func keepAmountsWithTheirAccounts(in snapshot: LedgerSnapshot) {
+        guard needsCounterAmount(in: snapshot) else { return }
+        if let held = counterAmountAccountID, held == accountID, !counterAmount.isEmpty,
+           let currency = currency(in: snapshot), currency == counterCurrency(in: snapshot),
+           amountCurrency == currency, counterAmountCurrency == currency {
+            (amount, counterAmount) = (counterAmount, amount)
+        }
+        counterAmountAccountID = counterAccountID
     }
 
     /// Hands the one amount a transfer showed to its receiving side, after a choice of
@@ -434,6 +464,7 @@ public struct EntryForm: Sendable, Equatable {
             amountCurrency = currency
             activeField = .amount
         }
+        keepAmountsWithTheirAccounts(in: snapshot)
         receive(shared, replacing: emptied, in: snapshot)
     }
 
@@ -457,6 +488,7 @@ public struct EntryForm: Sendable, Equatable {
             counterAmountCurrency = currency
         }
         activeField = .amount
+        keepAmountsWithTheirAccounts(in: snapshot)
         receive(shared, replacing: false, in: snapshot)
     }
 
@@ -579,6 +611,7 @@ public struct EntryForm: Sendable, Equatable {
         if hasTwoAmounts {
             (amount, counterAmount) = (counterAmount, amount)
             (amountCurrency, counterAmountCurrency) = (counterAmountCurrency, amountCurrency)
+            counterAmountAccountID = counterAccountID
         }
     }
 

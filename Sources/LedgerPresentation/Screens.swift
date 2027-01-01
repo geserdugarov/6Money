@@ -198,6 +198,10 @@ public struct AccountChoice: Sendable, Equatable, Identifiable {
 public struct AccountsScreen: Sendable, Equatable {
     public struct Row: Sendable, Equatable, Identifiable {
         public var id: UUID
+        /// The revision of the account the row shows. Restore, sent from the row of an
+        /// archived account, names it, so the ledger restores the account only as it was
+        /// listed.
+        public var revision: Int
         public var name: String
         public var icon: String
         public var color: String
@@ -229,7 +233,7 @@ public struct AccountsScreen: Sendable, Equatable {
         func row(_ account: Account) -> Row {
             let balance = balances[account.id] ?? .zero
             return Row(
-                id: account.id, name: account.name, icon: account.icon, color: account.color,
+                id: account.id, revision: account.revision, name: account.name, icon: account.icon, color: account.color,
                 balance: AmountFormat.string(balance, currency: account.currency), currency: account.currency,
                 isDefault: account.isDefault, isNegative: balance.isNegative
             )

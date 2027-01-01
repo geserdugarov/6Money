@@ -1020,9 +1020,6 @@ func exportData(rows: [String], closings: [String]) -> Data {
         func index(_ ordinal: Int) throws -> Int {
             try #require(batch.entries.firstIndex { $0.sourceOrdinal == ordinal })
         }
-        func row(_ ordinal: Int) throws -> Int {
-            try #require(batch.rows.firstIndex { $0.ordinal == ordinal })
-        }
 
         let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
         let unrecorded = "An entry made from a file row does not carry the type, the amounts and the currencies that row records."
@@ -1081,12 +1078,6 @@ func exportData(rows: [String], closings: [String]) -> Data {
                 if broken.openings[index].accountID == wallet { broken.openings[index].amount -= amount("10") }
             }
         }
-        // An applied row states what moved. One that no longer does has nothing to hold
-        // its entry to.
-        let source = try row(0)
-        try refused { $0.rows[source].source[4] = "ten" }
-        try refused { $0.rows[source].source[1] = "Gift" }
-        try refused { $0.rows[source].source = Array($0.rows[source].source.prefix(4)) }
         #expect(try store.changeSequence() == 0)
         #expect(store.snapshot.acceptsImport)
 
@@ -1100,6 +1091,105 @@ func exportData(rows: [String], closings: [String]) -> Data {
         #expect(spent(on: "2024-03-02") == ["-30", "-7.5"])
         let tin = try #require(batch.accounts.first { $0.name == "Reserve tin" }).id
         #expect(store.snapshot.balance(of: tin, through: day("2024-03-01")).text == "5")
+    }
+
+    /// The check that holds an entry to its file row read the row's kept fields with less
+    /// than the file decoder asks for. A row whose account label was cleared was committed as
+    /// applied, and so was a transfer whose fields name one account twice: records the
+    /// decoder sets aside. The check also took the fields on trust. An amount changed in
+    /// them, in the posting and in the opening together agreed all the way down, beside a
+    /// fingerprint that was still the one of the first amount.
+    @Test func appliedRowKeepsFieldsTheDecoderTakesUnderTheirOwnFingerprint() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "01.03.2024,Expense,Stage wallet,Props,10,USD,10,USD,,",
+                "02.03.2024,Transfer,Stage wallet,Reserve tin,5,USD,5,USD,,",
+                "02.03.2024,Income,Stage wallet,Fees,10,USD,10,USD,,first night",
+                // The decoder reads a Russian type, a lowercase code and a trailing zero, and
+                // the fingerprint is of what they read as.
+                "02.03.2024,Расход,Stage wallet,Props,7.50,usd,7.5,USD,,",
+            ],
+            closings: ["Stage wallet,60,USD", "Reserve tin,13,USD"]
+        ))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02")
+        ))
+        try batch.validate()
+        #expect(batch.rows.map(\.fingerprint) == export.transactions.map(\.fingerprint))
+        let (expense, transfer) = (0, 1)
+        #expect(batch.rows[transfer].source[1] == "Transfer")
+
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        func refused(_ reason: String, _ change: (inout ImportBatch) throws -> Void) rethrows {
+            var broken = batch
+            try change(&broken)
+            #expect(throws: LedgerError.invalidImport(reason)) { try store.apply(.importBatch(broken)) }
+        }
+        /// The fingerprint of a row's fields as they are after a change to them.
+        func fingerprint(_ row: ReceiptRow) throws -> String {
+            try LegacyRecord.decode(row.source).get().fingerprint
+        }
+
+        // Fields the decoder sets a row aside for. Nothing else in the batch changes, so
+        // every amount, currency and total is as the entry has it.
+        let unreadable = "An applied file row does not read as a transaction the import takes."
+        try refused(unreadable) { $0.rows[expense].source[2] = "" }
+        try refused(unreadable) { $0.rows[expense].source[3] = "" }
+        try refused(unreadable) { $0.rows[transfer].source[3] = $0.rows[transfer].source[2] }
+        try refused(unreadable) { $0.rows[expense].source[4] = "ten" }
+        try refused(unreadable) { $0.rows[expense].source[1] = "Gift" }
+        try refused(unreadable) { $0.rows[expense].source = Array($0.rows[expense].source.prefix(4)) }
+        // The same transfer between two currencies names two accounts, and is read as one.
+        #expect(try LegacyRecord.decode(["02.03.2024", "Transfer", "Cash", "Cash", "5", "USD", "4", "EUR", "", ""]).get().kind == .transfer)
+
+        // The fields no longer make the fingerprint beside them.
+        let unmatched = "An applied file row does not carry the fingerprint of the fields it keeps."
+        try refused(unmatched) { $0.rows[expense].fingerprint = nil }
+        try refused(unmatched) { $0.rows[expense].fingerprint = $0.rows[transfer].fingerprint }
+        try refused(unmatched) { $0.rows[expense].source[9] = "a note the file does not have" }
+        try refused(unmatched) { $0.rows[expense].source[2] = "Another wallet" }
+        // The amount changed in the fields, in the posting, on the category side, in the
+        // value and in the opening: 12 where the file says 10, with every total agreeing.
+        let wallet = try #require(batch.accounts.first { $0.name == "Stage wallet" }).id
+        let entry = try #require(batch.entries.firstIndex { $0.sourceOrdinal == expense })
+        func spendTwelve(_ broken: inout ImportBatch) {
+            broken.rows[expense].source[4] = "12"
+            broken.rows[expense].source[6] = "12"
+            broken.entries[entry].postings[0].amount = amount("-12")
+            broken.entries[entry].categoryAmount = Money(amount: amount("12"), currency: "USD")
+            broken.entries[entry].reportingAmount = amount("-12")
+            let opening = broken.openings.firstIndex { $0.accountID == wallet }!
+            broken.openings[opening].amount += amount("2")
+            broken.reportingOpening?.amount += amount("2")
+        }
+        try refused(unmatched) { spendTwelve(&$0) }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+        #expect(try store.receiptRows(changedAfter: 0).isEmpty)
+
+        // Under the fingerprint of the changed fields that batch is the import of another
+        // file, which records 12, and is sound.
+        var other = batch
+        spendTwelve(&other)
+        other.rows[expense].fingerprint = try fingerprint(other.rows[expense])
+        #expect(other.rows[expense].fingerprint != batch.rows[expense].fingerprint)
+        try other.validate()
+
+        // Another spelling of the same fields has the fingerprint they had.
+        var respelled = batch
+        respelled.rows[expense].source[1] = "Расход"
+        respelled.rows[expense].source[4] = "10.00"
+        respelled.rows[expense].source[5] = "usd"
+        try respelled.validate()
+
+        // A label is matched to an account by the import, and 001 lets the user map it. The
+        // account's own name is the user's, and a renamed one still matches its rows.
+        var renamed = batch
+        let account = try #require(renamed.accounts.firstIndex { $0.id == wallet })
+        renamed.accounts[account].name = "Everyday"
+        try store.apply(.importBatch(renamed))
+        #expect(store.snapshot.account(wallet)?.name == "Everyday")
+        #expect(store.snapshot.entries.count == 4)
     }
 
     /// An import sets the default currency. A preview that took USD from an empty ledger was
@@ -1134,7 +1224,7 @@ func exportData(rows: [String], closings: [String]) -> Data {
         try here.refresh()
         #expect(here.snapshot.reportingCurrency == "JPY")
         #expect(throws: LedgerError.reportingCurrencyChanged) {
-            try here.apply(.importBatch(batch, replacing: opened))
+            try here.apply(.importBatch(batch, replacing: ReplacedValuation(reportingCurrency: opened)))
         }
         #expect(here.snapshot.acceptsImport)
         #expect(try here.receiptRows(changedAfter: 0).isEmpty)
@@ -1144,9 +1234,106 @@ func exportData(rows: [String], closings: [String]) -> Data {
 
         // An import that names the currency the ledger has now replaces it, as one chosen
         // on the import screen over the currency shown there does.
-        try here.apply(.importBatch(batch, replacing: "JPY"))
+        try here.apply(.importBatch(batch, replacing: ReplacedValuation(reportingCurrency: "JPY")))
         #expect(here.snapshot.reportingCurrency == "USD")
         #expect(here.snapshot.entries.count == 1)
+    }
+
+    /// A ledger without accounts takes a rate and still takes an import. An import was
+    /// prepared with a euro rate of 1.25 for its balance day, another writer saved 2 for
+    /// that day, and the import replaced it: the rate is saved as the quote of the day, over
+    /// the one that is there. Nobody had seen the 2.
+    @Test func importNamesTheQuotesItTakesOverFrom() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sixmoney-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func ledger(_ name: String) -> String {
+            folder.appendingPathComponent("\(name).sqlite").path
+        }
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let cutoff = day("2024-03-02")
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: cutoff, rates: ["EUR": amount("1.25")]
+        ))
+        #expect(batch.rates == [Rate(currency: "EUR", day: cutoff, value: amount("1.25"))])
+        /// What an import screen names that opened on a dollar ledger and has shown no quote.
+        let unseen = ReplacedValuation(reportingCurrency: "USD")
+
+        let here = try LedgerStore(path: ledger("first"), defaultCurrency: "USD")
+        let other = try LedgerStore(path: ledger("first"), defaultCurrency: "USD")
+        try other.apply(.setRate(currency: "EUR", day: cutoff, value: amount("2")))
+        #expect(other.snapshot.acceptsImport, "A rate alone leaves the ledger empty")
+
+        // This store has not read the rate. It names the quotes it last published: none.
+        #expect(throws: LedgerError.rateChanged) { try here.apply(.importBatch(batch)) }
+        // Once it has, for a command that failed or one that had nothing to do with it, only
+        // what the import names tells that the 2 was never shown.
+        try here.refresh()
+        #expect(here.snapshot.rate(for: "EUR", on: cutoff) == amount("2"))
+        #expect(throws: LedgerError.rateChanged) { try here.apply(.importBatch(batch, replacing: unseen)) }
+        // A quote that is in effect on the balance day from an earlier one is taken over
+        // too, and one named for another day or another value is not the one that is there.
+        for named in [
+            Rate(currency: "EUR", day: cutoff, value: amount("1.25")),
+            Rate(currency: "EUR", day: day("2024-03-01"), value: amount("2")),
+            Rate(currency: "GBP", day: cutoff, value: amount("2")),
+        ] {
+            #expect(throws: LedgerError.rateChanged) {
+                try here.apply(.importBatch(batch, replacing: ReplacedValuation(reportingCurrency: "USD", rates: [named])))
+            }
+        }
+        #expect(here.snapshot.acceptsImport)
+        #expect(try here.receiptRows(changedAfter: 0).isEmpty)
+        try other.refresh()
+        #expect(other.snapshot.rates == [Rate(currency: "EUR", day: cutoff, value: amount("2"))], "The newer rate stands")
+
+        // An import that names the quote the ledger holds takes over from it, as a rate
+        // entered in Settings over the one shown there does.
+        try here.apply(.importBatch(batch, replacing: ReplacedValuation(here.snapshot)))
+        #expect(here.snapshot.rates == batch.rates)
+        #expect(try here.receiptRates(batch.receiptID) == batch.rates)
+        #expect(here.snapshot.entries.count == 4)
+
+        // Only the quote in effect on the balance day is taken over. One that starts later
+        // stays, as it does under a rate saved in Settings, and so does one for a currency
+        // the import brings no rate for. One from an earlier day is in effect on the balance
+        // day, and is named like one saved for the day itself.
+        let second = try LedgerStore(path: ledger("second"), defaultCurrency: "USD")
+        try second.apply(.setRate(currency: "EUR", day: day("2024-03-05"), value: amount("3")))
+        try second.apply(.setRate(currency: "GBP", day: cutoff, value: amount("1.5")))
+        try second.apply(.importBatch(batch, replacing: unseen))
+        #expect(second.snapshot.rate(for: "EUR", on: cutoff) == amount("1.25"))
+        #expect(second.snapshot.rate(for: "EUR", on: day("2024-03-05")) == amount("3"))
+        #expect(second.snapshot.rate(for: "GBP", on: cutoff) == amount("1.5"))
+        let third = try LedgerStore(path: ledger("third"), defaultCurrency: "USD")
+        let earlier = Rate(currency: "EUR", day: day("2024-02-20"), value: amount("2"))
+        try third.apply(.setRate(currency: earlier.currency, day: earlier.day, value: earlier.value))
+        #expect(throws: LedgerError.rateChanged) { try third.apply(.importBatch(batch, replacing: unseen)) }
+        try third.apply(.importBatch(batch, replacing: ReplacedValuation(reportingCurrency: "USD", rates: [earlier])))
+        #expect(third.snapshot.rates == [earlier] + batch.rates, "The earlier quote still values the days before")
+
+        // A quote that waits under another currency. The ledger reported in dollars when
+        // the rate was saved and reports in yen now, so no snapshot shows the rate, and an
+        // import into dollars would bring it back and replace it.
+        let fourth = try LedgerStore(path: ledger("fourth"), defaultCurrency: "USD")
+        try fourth.apply(.setRate(currency: "EUR", day: cutoff, value: amount("2")))
+        try fourth.apply(.setReportingCurrency("JPY"))
+        #expect(fourth.snapshot.rates.isEmpty)
+        #expect(fourth.snapshot.acceptsImport)
+        #expect(throws: LedgerError.ledgerNotEmpty) { try fourth.apply(.importBatch(batch)) }
+        #expect(throws: LedgerError.ledgerNotEmpty) {
+            try fourth.apply(.importBatch(batch, replacing: ReplacedValuation(reportingCurrency: "JPY", rates: batch.rates)))
+        }
+        #expect(fourth.snapshot.reportingCurrency == "JPY")
+        try fourth.apply(.setReportingCurrency("USD"))
+        #expect(fourth.snapshot.rates == [Rate(currency: "EUR", day: cutoff, value: amount("2"))], "The waiting rate is as it was")
+        // Back under dollars it is there to be named. Deleting the data clears it as well.
+        try fourth.apply(.setReportingCurrency("JPY"))
+        try fourth.apply(.deleteAllData)
+        try fourth.apply(.importBatch(batch))
+        #expect(fourth.snapshot.reportingCurrency == "USD")
+        #expect(fourth.snapshot.rates == batch.rates)
     }
 
     /// Resetting and importing the same file gives the new entries the IDs of the old ones.

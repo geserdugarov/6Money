@@ -78,6 +78,9 @@ struct AccountEditView: View {
     /// ledger refuses the draft when the account has been saved again since.
     @State private var revision: Int?
     @State private var problem: String?
+    /// Why Archive or Restore was refused. It is shown under that button, which can be a
+    /// screen away from the name.
+    @State private var archiveProblem: String?
     @State private var loaded = false
 
     var body: some View {
@@ -118,14 +121,18 @@ struct AccountEditView: View {
                             }
                         }
                         Button(existing.isArchived ? "Restore account" : "Archive account") {
+                            // The action is for the account as this section reads at the tap.
+                            let shown = existing
                             model.start {
-                                if await model.perform(.setAccountArchived(existing.id, !existing.isArchived)) {
-                                    dismiss()
-                                }
+                                await setArchived(!shown.isArchived, shown: shown)
                             }
                         }
                     } footer: {
-                        Text("An archived account keeps its history. It leaves the account lists and the total.")
+                        if let archiveProblem {
+                            Text(archiveProblem).foregroundStyle(Theme.expense)
+                        } else {
+                            Text("An archived account keeps its history. It leaves the account lists and the total.")
+                        }
                     }
                 }
             }
@@ -192,6 +199,25 @@ struct AccountEditView: View {
             problem = AppModel.describe(error)
         }
     }
+
+    /// Archives or restores the account as the section showed it, and names that revision.
+    private func setArchived(_ archived: Bool, shown: Account) async {
+        do {
+            try await model.run(.setAccountArchived(shown.id, archived, revision: shown.revision))
+            dismiss()
+        } catch LedgerError.accountChanged {
+            // Another writer saved the account since the section was drawn: it may have the
+            // star now, which archiving would clear. The model shows the ledger as it is by
+            // now, so the section reads the account as it is, and the fields start again
+            // from it as they do after a refused Save.
+            if let current = model.snapshot.account(shown.id) {
+                load(current)
+            }
+            archiveProblem = LedgerError.accountChanged.errorDescription
+        } catch {
+            archiveProblem = AppModel.describe(error)
+        }
+    }
 }
 
 struct CategoryEditView: View {
@@ -205,6 +231,8 @@ struct CategoryEditView: View {
     /// The revision of the category the fields were filled in from, as for an account.
     @State private var revision: Int?
     @State private var problem: String?
+    /// Why Archive or Restore was refused, shown under that button.
+    @State private var archiveProblem: String?
     @State private var loaded = false
     @State private var child: CategoryEditor?
 
@@ -248,14 +276,18 @@ struct CategoryEditView: View {
                     }
                     Section {
                         Button(existing.isArchived ? "Restore category" : "Archive category") {
+                            // The action is for the category as this section reads at the tap.
+                            let shown = existing
                             model.start {
-                                if await model.perform(.setCategoryArchived(existing.id, !existing.isArchived)) {
-                                    dismiss()
-                                }
+                                await setArchived(!shown.isArchived, shown: shown)
                             }
                         }
                     } footer: {
-                        Text("An archived category keeps its history. It is no longer offered for new entries.")
+                        if let archiveProblem {
+                            Text(archiveProblem).foregroundStyle(Theme.expense)
+                        } else {
+                            Text("An archived category keeps its history. It is no longer offered for new entries.")
+                        }
                     }
                 }
             }
@@ -327,6 +359,21 @@ struct CategoryEditView: View {
             problem = LedgerError.categoryChanged.errorDescription
         } catch {
             problem = AppModel.describe(error)
+        }
+    }
+
+    /// Archives or restores the category as the section showed it, as for an account.
+    private func setArchived(_ archived: Bool, shown: LedgerCore.Category) async {
+        do {
+            try await model.run(.setCategoryArchived(shown.id, archived, revision: shown.revision))
+            dismiss()
+        } catch LedgerError.categoryChanged {
+            if let current = model.snapshot.category(shown.id) {
+                load(current)
+            }
+            archiveProblem = LedgerError.categoryChanged.errorDescription
+        } catch {
+            archiveProblem = AppModel.describe(error)
         }
     }
 }

@@ -18,11 +18,18 @@ struct ImportView: View {
     @State private var export: LegacyExport?
     @State private var preview = ImportPreview()
     @State private var currency = ""
-    /// The ledger's default currency when the summary was filled in. The field above starts
-    /// from it when the file proposes none, and the import names it as the one it replaces:
-    /// confirmed as it opened, the screen would otherwise put it back over a currency that
-    /// another writer has set since.
-    @State private var openedCurrency = ""
+    /// What the import names as the valuation it takes over from.
+    ///
+    /// Its currency is the ledger's default one when the summary was filled in. The field
+    /// above starts from it when the file proposes none: confirmed as it opened, the screen
+    /// would otherwise put it back over a currency that another writer has set since.
+    ///
+    /// Its quotes are the ones this screen has shown, which is none to begin with. A ledger
+    /// without accounts can still hold a rate that was saved somewhere else, and the rates
+    /// entered here are saved over the ones in effect on the balance day. The ledger
+    /// refuses that for a quote that is not named, the screen then says which rate the
+    /// ledger holds, and the next Import names it.
+    @State private var opened = ReplacedValuation(reportingCurrency: "")
     /// The day the closing balances describe. The file's latest day is suggested. A file with
     /// no dated rows leaves this nil until the user chooses a day.
     @State private var cutoff: LedgerDay?
@@ -260,8 +267,8 @@ struct ImportView: View {
             switch result {
             case .success(let file):
                 preview = file.preview
-                openedCurrency = model.snapshot.reportingCurrency
-                currency = file.preview.proposedReportingCurrency ?? openedCurrency
+                opened = ReplacedValuation(reportingCurrency: model.snapshot.reportingCurrency)
+                currency = file.preview.proposedReportingCurrency ?? opened.reportingCurrency
                 cutoff = file.preview.lastDay
                 export = file.export
             case .failure(let failure):
@@ -281,7 +288,7 @@ struct ImportView: View {
         // at its top, with the new message out of sight under the Import button.
         isImporting = true
         let delay = model.importDelay
-        let replaced = openedCurrency
+        let replaced = opened
         work = Task {
             let planned = await ImportView.plan(export, options, delay: delay)
             // Cancel and this check both run on the main actor. A cancel lands before the
@@ -308,7 +315,7 @@ struct ImportView: View {
         }
     }
 
-    private func save(_ batch: ImportBatch, replacing replaced: String) async {
+    private func save(_ batch: ImportBatch, replacing replaced: ReplacedValuation) async {
         do {
             try await model.run(.importBatch(batch, replacing: replaced))
             problem = nil
@@ -319,18 +326,28 @@ struct ImportView: View {
             // Another writer changed the default currency while this screen was open. The
             // model shows the ledger as it is by now, and the next Import starts from that.
             let now = model.snapshot.reportingCurrency
-            guard now != replaced else {
+            guard now != replaced.reportingCurrency else {
                 // The file could not be read after the refusal, so the currency is not known.
                 problem = LedgerError.reportingCurrencyChanged.errorDescription
                 return
             }
             // A field that only repeated the ledger's currency takes the one it has now. A
             // currency the file proposed or the user typed stays, for the user to confirm.
-            if preview.proposedReportingCurrency == nil, batch.reportingCurrency == replaced {
+            if preview.proposedReportingCurrency == nil, batch.reportingCurrency == replaced.reportingCurrency {
                 currency = now
             }
-            openedCurrency = now
+            // No quote in the new currency has been shown here yet.
+            opened = ReplacedValuation(reportingCurrency: now)
             problem = "The default currency was changed to \(now) somewhere else while this import was open, so nothing was imported. Check the default currency above, then import again."
+        } catch LedgerError.rateChanged {
+            // The ledger holds a rate that this import would replace and that this screen
+            // has not shown. The model shows the ledger as it is by now, and the message
+            // names the rate. The rates entered above stay, for the user to confirm over
+            // it, and the next Import names what was shown. Without a message the file
+            // could not be read after the refusal, and the rate is not known.
+            let notice = ImportRateNotice(batch: batch, named: replaced, snapshot: model.snapshot)
+            opened = notice.shown
+            problem = notice.message ?? LedgerError.rateChanged.errorDescription
         } catch {
             problem = AppModel.describe(error)
         }

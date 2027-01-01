@@ -77,7 +77,7 @@ struct AccountsView: View {
                                     .buttonStyle(.plain)
                                     Button("Restore") {
                                         model.start {
-                                            await model.perform(.setAccountArchived(row.id, false))
+                                            await model.perform(.setAccountArchived(row.id, false, revision: row.revision))
                                         }
                                     }
                                     .buttonStyle(.bordered)

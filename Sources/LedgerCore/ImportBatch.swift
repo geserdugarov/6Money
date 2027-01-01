@@ -48,11 +48,12 @@ extension ImportBatch {
     ///
     /// The batch is a value with public fields. What the planner works out is checked again
     /// here: every file row carries the day of its own date field and keeps to the cutoff
-    /// day, an applied row and its entry name each other, that entry moves what the row's
-    /// kept fields record, the income or expense made from a row is worth what that row
-    /// records, each account reaches the closing balance the receipt records for it, and
-    /// closing balances come with an opening value that, with the entries, makes what they
-    /// are worth.
+    /// day, an applied row and its entry name each other, the fields that row keeps read as
+    /// a record the file decoder takes and are the ones its fingerprint was made from, the
+    /// entry moves what those fields record, the income or expense made from a row is worth
+    /// what that row records, each account reaches the closing balance the receipt records
+    /// for it, and closing balances come with an opening value that, with the entries, makes
+    /// what they are worth.
     ///
     /// The records are new, so each starts at its first revision, and the order they bring
     /// stays within their own number. A later change adds one to a revision, and a new
@@ -235,13 +236,13 @@ extension ImportBatch {
         // an expense or a transfer, and with the row's second amount on the other side.
         // That is the category side of income and an expense, and the account a transfer
         // arrives on.
-        func moves(_ entry: Entry, _ recorded: ReceiptRow.Movement) -> Bool {
+        func moves(_ entry: Entry, _ recorded: LegacyRecord) -> Bool {
             func holds(_ posting: Posting, _ amount: Amount, _ currency: String) -> Bool {
                 posting.amount == amount && accountCurrencies[posting.accountID] == currency
             }
-            guard entry.kind == recorded.kind else { return false }
+            guard entry.kind == recorded.kind.entryKind else { return false }
             let (first, second) = (recorded.amount, recorded.amount2)
-            switch entry.kind {
+            switch recorded.kind {
             case .income:
                 return holds(entry.postings[0], first.amount, first.currency) && entry.categoryAmount == second
             case .expense:
@@ -250,8 +251,6 @@ extension ImportBatch {
             case .transfer:
                 return holds(entry.postings[0], first.amount.negated, first.currency)
                     && holds(entry.postings[1], second.amount, second.currency)
-            case .adjustment:
-                return false
             }
         }
 
@@ -278,13 +277,30 @@ extension ImportBatch {
                       entry.day == row.day, linkedEntries.insert(entryID).inserted else {
                     throw invalid("An applied file row does not match the entry made from it.")
                 }
-                // The receipt keeps the row's fields as the file has them, and the entry
-                // is a field of the batch like any other. The totals below cannot tell
-                // which row an amount belongs to: two expenses of 10 and 30 with their
-                // amounts exchanged add up as before, on every account and across them,
-                // and the first day then reports 30 beside a row that records 10. So the
-                // entry is held to its own row here, before anything is worked out from it.
-                guard let recorded = row.movement, moves(entry, recorded) else {
+                // The receipt keeps the row's fields as the file has them, and they are
+                // read here the way the file was: through the decoder that set its rows
+                // aside. A row it would not take was never applied. One whose account
+                // label was cleared, or whose transfer names one account twice in one
+                // currency, would leave an applied receipt for a record no import makes
+                // an entry from. Which account of the batch a label was mapped to is not
+                // read from it, and a renamed account still matches its row.
+                guard case .success(let recorded) = LegacyRecord.decode(row.source) else {
+                    throw invalid("An applied file row does not read as a transaction the import takes.")
+                }
+                // The fingerprint is what a later import knows the row by. It is of the
+                // kept fields or it is of nothing: with an amount changed in the fields,
+                // in the posting and in the opening together, everything below agrees,
+                // and the receipt would still carry the fingerprint of the first amount.
+                guard row.fingerprint == recorded.fingerprint else {
+                    throw invalid("An applied file row does not carry the fingerprint of the fields it keeps.")
+                }
+                // The entry is a field of the batch like any other. The totals below
+                // cannot tell which row an amount belongs to: two expenses of 10 and 30
+                // with their amounts exchanged add up as before, on every account and
+                // across them, and the first day then reports 30 beside a row that
+                // records 10. So the entry is held to its own row here, before anything
+                // is worked out from it.
+                guard moves(entry, recorded) else {
                     throw invalid("An entry made from a file row does not carry the type, the amounts and the currencies that row records.")
                 }
                 // Income and an expense are then valued the way the import values a row:
@@ -422,33 +438,6 @@ public struct ReceiptRow: Sendable, Hashable {
         self.entryID = entryID
         self.source = source
         self.error = error
-    }
-}
-
-extension ReceiptRow {
-    /// What a transaction record says moved, as its source fields read: the type in the
-    /// second field, an amount and its currency in the fifth and sixth, and a second amount
-    /// and its currency in the seventh and eighth. The first amount is on the record's own
-    /// account. The second is on the category side of income and an expense, and is what
-    /// the other account of a transfer receives. Both are unsigned.
-    struct Movement: Equatable {
-        var kind: EntryKind
-        var amount: Money
-        var amount2: Money
-    }
-
-    /// The movement the kept fields record, read the way the export decoder reads them. Nil
-    /// when they do not read as one, as in a row that was set aside.
-    var movement: Movement? {
-        guard source.count == 10, let kind = EntryKind(legacyCSV: source[1]),
-              let amount = Amount(legacyCSV: source[4]), let currency = CurrencyCode.legacyCSV(source[5]),
-              let amount2 = Amount(legacyCSV: source[6]), let currency2 = CurrencyCode.legacyCSV(source[7]) else {
-            return nil
-        }
-        return Movement(
-            kind: kind, amount: Money(amount: amount, currency: currency),
-            amount2: Money(amount: amount2, currency: currency2)
-        )
     }
 }
 

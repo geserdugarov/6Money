@@ -41,20 +41,7 @@ extension LegacyExportError: LocalizedError {
 /// that a malformed first balance cannot disappear. Type tokens are decoded in English
 /// and Russian.
 public struct LegacyExport: Sendable {
-    public enum Kind: String, Sendable {
-        case income = "Income"
-        case expense = "Expense"
-        case transfer = "Transfer"
-
-        init?(token: String) {
-            switch EntryKind(legacyCSV: token) {
-            case .income: self = .income
-            case .expense: self = .expense
-            case .transfer: self = .transfer
-            case .adjustment, nil: return nil
-            }
-        }
-    }
+    public typealias Kind = LegacyRecord.Kind
 
     public struct Transaction: Sendable, Equatable {
         /// Zero-based position among the file's transaction records, valid or not.
@@ -196,45 +183,25 @@ public struct LegacyExport: Sendable {
             || labels == ["NAAM", "SALDO", "VALUTA"]
     }
 
+    /// Reads one row through the ledger's own decoder of a record. The ledger reads the
+    /// fields a receipt row keeps through it again, and holds the row and its entry to them.
     private static func transaction(_ record: [String], ordinal: Int) -> Result<Transaction, InvalidRow> {
-        let day = record.first.flatMap(LedgerDay.init(legacyCSV:))
-        func invalid(_ reason: String) -> Result<Transaction, InvalidRow> {
-            .failure(InvalidRow(ordinal: ordinal, source: record, reason: reason, day: day))
+        switch LegacyRecord.decode(record) {
+        case .success(let decoded):
+            return .success(Transaction(
+                ordinal: ordinal, source: record, day: decoded.day, kind: decoded.kind,
+                fromAccount: decoded.account, destination: decoded.destination,
+                amount: decoded.amount.amount, currency: decoded.amount.currency,
+                amount2: decoded.amount2.amount, currency2: decoded.amount2.currency,
+                tags: decoded.tags, notes: decoded.notes, fingerprint: decoded.fingerprint
+            ))
+        case .failure(let unreadable):
+            // A row that is set aside keeps its day when the date field reads as one.
+            return .failure(InvalidRow(
+                ordinal: ordinal, source: record, reason: unreadable.reason,
+                day: record.first.flatMap(LedgerDay.init(legacyCSV:))
+            ))
         }
-        guard record.count == 10 else { return invalid("Expected 10 fields, found \(record.count)") }
-        guard let day else { return invalid("Unreadable date “\(record[0])”") }
-        guard let kind = Kind(token: record[1]) else { return invalid("Unknown type “\(record[1])”") }
-        guard !record[2].isEmpty else { return invalid("Missing account") }
-        guard !record[3].isEmpty else { return invalid("Missing category or receiving account") }
-        // The type, the amounts and the currencies are read through the ledger's own decoders.
-        // It reads them again from the fields a receipt row keeps, and holds the entry to them.
-        guard let amount = Amount(legacyCSV: record[4]) else { return invalid("Unreadable amount “\(record[4])”") }
-        guard let currency = CurrencyCode.legacyCSV(record[5]) else {
-            return invalid("Unreadable currency “\(record[5])”")
-        }
-        guard let amount2 = Amount(legacyCSV: record[6]) else {
-            return invalid("Unreadable second amount “\(record[6])”")
-        }
-        guard let currency2 = CurrencyCode.legacyCSV(record[7]) else {
-            return invalid("Unreadable second currency “\(record[7])”")
-        }
-        // Accounts are told apart by name and currency, so this transfer would put both legs
-        // on one account. Either the row is wrong or it names two accounts this version
-        // cannot tell apart.
-        guard kind != .transfer || record[2] != record[3] || currency != currency2 else {
-            return invalid("Transfer from an account to itself")
-        }
-
-        let canonical = [
-            day.iso, kind.rawValue, record[2], record[3], amount.text, currency, amount2.text, currency2,
-            record[8], record[9],
-        ]
-        return .success(Transaction(
-            ordinal: ordinal, source: record, day: day, kind: kind, fromAccount: record[2],
-            destination: record[3], amount: amount, currency: currency, amount2: amount2,
-            currency2: currency2, tags: record[8], notes: record[9],
-            fingerprint: ImportIdentity.fingerprint(canonical)
-        ))
     }
 
     private static func closing(_ record: [String], ordinal: Int) throws -> Closing {

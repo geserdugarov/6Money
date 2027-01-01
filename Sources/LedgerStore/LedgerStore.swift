@@ -257,8 +257,14 @@ public final class LedgerStore {
             )
             return nil
 
-        case .setAccountArchived(let id, let archived):
-            guard snapshot.account(id) != nil else { throw LedgerError.unknownAccount }
+        case .setAccountArchived(let id, let archived, let revision):
+            guard let existing = snapshot.account(id) else { throw LedgerError.unknownAccount }
+            // The action was sent from a screen showing one revision of the account. If the
+            // account was saved again since, archiving it would also clear a star that
+            // another writer has just given it, with nobody having seen it there.
+            guard (revision ?? self.snapshot.account(id)?.revision) == existing.revision else {
+                throw LedgerError.accountChanged
+            }
             try database.run(
                 """
                 UPDATE account SET archived = ?, is_default = CASE WHEN ? = 1 THEN 0 ELSE is_default END,
@@ -297,8 +303,12 @@ public final class LedgerStore {
             )
             return nil
 
-        case .setCategoryArchived(let id, let archived):
-            guard snapshot.category(id) != nil else { throw LedgerError.unknownCategory }
+        case .setCategoryArchived(let id, let archived, let revision):
+            guard let existing = snapshot.category(id) else { throw LedgerError.unknownCategory }
+            // As for an account: the category is archived or restored as it was shown.
+            guard (revision ?? self.snapshot.category(id)?.revision) == existing.revision else {
+                throw LedgerError.categoryChanged
+            }
             try database.run(
                 "UPDATE category SET archived = ?, revision = \(LedgerStore.nextRevision), change_seq = ? WHERE id = ?",
                 [.flag(archived), .integer(change), .text(id.sqlText)]
@@ -416,10 +426,12 @@ public final class LedgerStore {
             // ledger had then. While the ledger is empty another writer can change it. An
             // import that started from the earlier currency would put it back unseen, and
             // with entries in the ledger Settings could no longer correct it.
-            guard (replacing ?? self.snapshot.reportingCurrency) == snapshot.reportingCurrency else {
+            let replaced = replacing ?? ReplacedValuation(self.snapshot)
+            guard replaced.reportingCurrency == snapshot.reportingCurrency else {
                 throw LedgerError.reportingCurrencyChanged
             }
             try batch.validate()
+            try checkQuotes(takenOverBy: batch, named: replaced, in: snapshot)
             try commit(batch, change)
             return batch.receiptID
 
@@ -458,6 +470,39 @@ public final class LedgerStore {
         )
         try insert(entry, change)
         return entry.id
+    }
+
+    /// An import saves its rates as the active quotes of its balance day. Each takes over
+    /// from the quote in effect for its currency by that day, and replaces one saved for the
+    /// day itself. A ledger without accounts takes a rate and still takes an import, so
+    /// another writer can save one while an import is being prepared: a euro rate of 2 on
+    /// the balance day was replaced by the import's 1.25, with nobody having seen the 2.
+    ///
+    /// So the import names the quotes it takes over from, as a rate saved in Settings does,
+    /// and is refused when the file holds another one. A batch in the ledger's default
+    /// currency is checked against the quotes of that currency. A batch in another currency
+    /// makes that one the default, and quotes that were saved while the ledger had it before
+    /// come back into effect with it. No snapshot shows those, so no caller can have named
+    /// them: while one would be taken over, the ledger is not empty for this import.
+    private func checkQuotes(
+        takenOverBy batch: ImportBatch, named replaced: ReplacedValuation, in snapshot: LedgerSnapshot
+    ) throws {
+        for rate in batch.rates {
+            if batch.reportingCurrency == snapshot.reportingCurrency {
+                let held = snapshot.quote(for: rate.currency, on: batch.cutoffDay)
+                guard replaced.quote(for: rate.currency, on: batch.cutoffDay) == held else {
+                    throw LedgerError.rateChanged
+                }
+            } else {
+                let waiting = try database.query(
+                    "SELECT day FROM rate WHERE currency = ? AND target = ?",
+                    [.text(rate.currency), .text(batch.reportingCurrency)]
+                ) { try LedgerStore.value(LedgerDay(iso: $0.string(0))) }
+                guard !waiting.contains(where: { $0 <= batch.cutoffDay }) else {
+                    throw LedgerError.ledgerNotEmpty
+                }
+            }
+        }
     }
 
     private func commit(_ batch: ImportBatch, _ change: Int) throws {

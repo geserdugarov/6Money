@@ -1,3 +1,4 @@
+import Foundation
 import LedgerCore
 import Testing
 @testable import LedgerPresentation
@@ -58,6 +59,57 @@ func day(_ iso: String) -> LedgerDay {
         #expect(movement("0") == "0")
         // Totals keep rounding to cents.
         #expect(AmountFormat.string(amount("-0.0005"), currency: "BTC") == "0\(gap)₿")
+    }
+
+    /// Every space was taken out of a typed number before it was read. `1,25` and `9` pasted
+    /// on two lines into the rate field read `1,25 9` and were saved as 1,259.
+    @Test func typedNumberTakesSpacesOnlyBetweenDigitGroups() {
+        func typed(_ text: String) -> String? {
+            Amount(typed: text)?.text
+        }
+        #expect(typed("1250,5") == "1250.5")
+        #expect(typed("1250.5") == "1250.5")
+        #expect(typed("\(AmountFormat.minus)0,5") == "-0.5")
+        #expect(typed("-12") == "-12")
+        // A grouped number, with any of the spaces one is written with. What the app shows
+        // can be pasted back.
+        #expect(typed("2 507 318,60") == "2507318.6")
+        #expect(typed("1\u{00A0}250") == "1250")
+        #expect(typed("12\u{202F}345\u{2009}678,9") == "12345678.9")
+        #expect(typed(AmountFormat.string(amount("-1234567.65"))) == "-1234567.65")
+        // Space around the number is not part of it.
+        #expect(typed(" 1,25\n") == "1.25")
+        #expect(typed("  1 250  ") == "1250")
+
+        // Two numbers side by side are not one.
+        for text in ["1,25\n9", "1,25 9", "1.25\u{00A0}9", "0,5 000", "1\n250", "1\t250", "3\r\n000"] {
+            #expect(typed(text) == nil, "\(text.debugDescription)")
+        }
+        // Neither are groups that no grouped number has.
+        for text in ["1 25", "12 34", "1250 000", "1 0000", "1  000", "1 000 00", " 1 2 3 ", "- 5", "1 ,5", "1, 5"] {
+            #expect(typed(text) == nil, "\(text.debugDescription)")
+        }
+        // As before: one separator, digits on both sides of it, and nothing else.
+        for text in ["", " ", ",5", "5,", "1,2,3", "1,234.56", "abc", "5 $", "+5"] {
+            #expect(typed(text) == nil, "\(text.debugDescription)")
+        }
+
+        // The three fields that read a typed number share the rule.
+        var inputs = RateInputs()
+        inputs.setText("1,25\n9", for: "EUR", in: "USD")
+        inputs.setText("1 250", for: "JPY", in: "USD")
+        #expect(inputs.rates(for: ["EUR", "JPY"], in: "USD") == ["JPY": amount("1250")])
+        let snapshot = LedgerSnapshot(ledgerID: UUID(), reportingCurrency: "USD")
+        var rate = RateForm(currency: "EUR", day: day("2024-03-02"), snapshot: snapshot)
+        rate.text = "1,25 9"
+        #expect(rate.command == nil)
+        rate.text = "1,259"
+        #expect(rate.command != nil)
+        var balance = BalanceForm(accountID: UUID(), day: day("2024-03-02"), snapshot: snapshot)
+        balance.text = "1 000,5\n2"
+        #expect(balance.target == nil)
+        balance.text = "1 000,5"
+        #expect(balance.target == amount("1000.5"))
     }
 
     @Test func typedRatesBelongToTheirCurrencyPair() {

@@ -655,6 +655,87 @@ private let gap = "\u{00A0}"
         #expect(try sent(first).replacing == .quote(nil, in: "JPY"))
     }
 
+    /// A euro rate form opens under dollars, and another writer makes the euro the default
+    /// currency. The refusal filled the form in again as euros per euro, and each Save after
+    /// that was refused with `EUR is not a currency code`.
+    @Test func rateFormTakesNoQuoteOnceItsCurrencyIsTheDefault() {
+        let ledgerID = UUID()
+        func snapshot(_ currency: String) -> LedgerSnapshot {
+            LedgerSnapshot(ledgerID: ledgerID, reportingCurrency: currency, accounts: [sample.envelope, sample.pocket])
+        }
+        var form = RateForm(currency: "EUR", day: sample.today, snapshot: snapshot("USD"))
+        form.text = "1,25"
+        #expect(form.takesQuote(in: snapshot("USD")))
+        #expect(form.takesQuote(in: snapshot("JPY")), "Under yen the euro is still quoted")
+        #expect(!form.takesQuote(in: snapshot("EUR")))
+        #expect(form.noQuoteText == "EUR is now the default currency, which needs no rate. Nothing was saved.")
+        // What the form still holds was entered as dollars, and names them: the ledger
+        // refuses it for the currency, before it reads a quote of the euro in itself.
+        guard case .setRate("EUR", _, _, .quote(nil, in: "USD"))? = form.command else {
+            Issue.record("The form names the currency it opened under")
+            return
+        }
+    }
+
+    /// The import screen shows no rate the ledger holds. Refused over one, it names the
+    /// rate, and the next import names it to the ledger.
+    @Test func importNoticeNamesTheQuotesTheLedgerHolds() {
+        let cutoff = day("2024-03-02")
+        func batch(_ currency: String = "USD") -> ImportBatch {
+            ImportBatch(
+                receiptID: UUID(), fileDigest: "00", cutoffDay: cutoff, reportingCurrency: currency,
+                accounts: [], categories: [], entries: [], openings: [], reportingOpening: nil,
+                rates: [
+                    Rate(currency: "EUR", day: cutoff, value: amount("1.25")),
+                    Rate(currency: "GBP", day: cutoff, value: amount("1.5")),
+                ],
+                rows: [], closings: []
+            )
+        }
+        func snapshot(_ rates: [Rate], currency: String = "USD") -> LedgerSnapshot {
+            LedgerSnapshot(ledgerID: UUID(), reportingCurrency: currency, rates: rates)
+        }
+        let unseen = ReplacedValuation(reportingCurrency: "USD")
+        let euro = Rate(currency: "EUR", day: cutoff, value: amount("2"))
+        let pound = Rate(currency: "GBP", day: day("2024-02-20"), value: amount("1.1875"))
+        let later = Rate(currency: "GBP", day: day("2024-03-05"), value: amount("3"))
+        let yen = Rate(currency: "JPY", day: cutoff, value: amount("0.0067"))
+
+        // One rate saved for the balance day. The later pound and the yen are not taken over.
+        var notice = ImportRateNotice(batch: batch(), named: unseen, snapshot: snapshot([euro, later, yen]))
+        #expect(notice.unseen == [euro])
+        #expect(notice.shown == ReplacedValuation(reportingCurrency: "USD", rates: [euro]))
+        #expect(notice.message == "The ledger already holds a rate saved somewhere else: 1 EUR = 2\(gap)$ from 2 March 2024. Importing puts the rate entered above in its place from the balance day on, so nothing was imported yet. Check the rates, then import again.")
+
+        // Two, one of them in effect from an earlier day.
+        notice = ImportRateNotice(batch: batch(), named: unseen, snapshot: snapshot([euro, pound, later]))
+        #expect(notice.unseen == [euro, pound])
+        #expect(notice.shown.rates == [euro, pound])
+        #expect(notice.message == "The ledger already holds rates saved somewhere else: 1 EUR = 2\(gap)$ from 2 March 2024, 1 GBP = 1,1875\(gap)$ from 20 February 2024. Importing puts the rates entered above in their place from the balance day on, so nothing was imported yet. Check the rates, then import again.")
+        // With the euro shown before, only the pound is news. Both are named from then on.
+        notice = ImportRateNotice(
+            batch: batch(), named: ReplacedValuation(reportingCurrency: "USD", rates: [euro]),
+            snapshot: snapshot([euro, pound])
+        )
+        #expect(notice.unseen == [pound])
+        #expect(notice.shown.rates == [euro, pound])
+
+        // Nothing to name: the ledger on screen holds what the import named, as it does
+        // when the file could not be read after the refusal.
+        notice = ImportRateNotice(batch: batch(), named: unseen, snapshot: snapshot([later, yen]))
+        #expect(notice.unseen.isEmpty)
+        #expect(notice.message == nil)
+        #expect(notice.shown == unseen)
+        // Quotes under another default currency than the import's are not the ones it
+        // takes over from.
+        notice = ImportRateNotice(batch: batch("JPY"), named: unseen, snapshot: snapshot([euro]))
+        #expect(notice.message == nil)
+        #expect(notice.shown == unseen)
+        notice = ImportRateNotice(batch: batch(), named: unseen, snapshot: snapshot([euro], currency: "CHF"))
+        #expect(notice.message == nil)
+        #expect(notice.shown == unseen)
+    }
+
     /// The footer said that the rate applies from today. The form keeps the day it opened
     /// on, so after midnight Save wrote a rate for yesterday under that promise.
     @Test func rateFormNamesTheDayItsRateTakesEffect() {
