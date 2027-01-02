@@ -1192,6 +1192,109 @@ func exportData(rows: [String], closings: [String]) -> Data {
         #expect(store.snapshot.entries.count == 4)
     }
 
+    /// A dollar ledger with one GBP account, and an expense that the file records as euros
+    /// on its category side. The import values that expense from the euros, so it asks for
+    /// a EUR rate beside the GBP one and saves both. Settings listed the currencies of the
+    /// accounts, and the euro rate could be neither seen nor changed.
+    @Test func importedRateForACurrencyWithoutAnAccountIsListed() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: ["01.03.2024,Expense,Travel tin,Props,8,GBP,10,EUR,,"], closings: ["Travel tin,100,GBP"]
+        ))
+        #expect(ImportPlanner.requiredRates(export, reportingCurrency: "USD") == ["EUR", "GBP"])
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-01"),
+            rates: ["EUR": amount("1.25"), "GBP": amount("1.5")]
+        ))
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        try store.apply(.importBatch(batch))
+        #expect(store.snapshot.entries.map(\.reportingAmount.text) == ["-12.5"])
+        #expect(store.snapshot.accounts.map(\.currency) == ["GBP"])
+        #expect(store.snapshot.foreignCurrencies == ["GBP"])
+        // Both quotes are the ledger's, and both are listed: the account's currency first.
+        #expect(store.snapshot.rates.map(\.currency) == ["EUR", "GBP"])
+        #expect(store.snapshot.rateCurrencies == ["GBP", "EUR"])
+        // The euro rate is changed like any other, over the quote that is shown.
+        let quote = try #require(store.snapshot.quote(for: "EUR", on: day("2024-03-05")))
+        try store.apply(.setRate(
+            currency: "EUR", day: day("2024-03-05"), value: amount("1.3"), replacing: .quote(quote, in: "USD")
+        ))
+        #expect(store.snapshot.rate(for: "EUR", on: day("2024-03-05"))?.text == "1.3")
+        #expect(store.snapshot.rateCurrencies == ["GBP", "EUR"])
+        // The receipt keeps the rate the import was valued with.
+        #expect(try store.receiptRates(batch.receiptID).map(\.value.text) == ["1.25", "1.5"])
+    }
+
+    /// A planned batch had the note of one entry and the tags of another changed, and nothing
+    /// else. The rows kept the fields and the fingerprint of the file, every amount agreed,
+    /// and the batch was committed: search then found an entry under text that its own
+    /// receipt row does not record.
+    @Test func importedEntryCarriesTheNoteAndTagsOfItsRow() throws {
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "01.03.2024,Expense,Stage wallet,Props,10,USD,10,USD,paint,two brushes",
+                "02.03.2024,Income,Stage wallet,Fees,10,USD,10,USD,door,first night",
+                "02.03.2024,Transfer,Stage wallet,Reserve tin,5,USD,5,USD,,",
+            ],
+            closings: ["Stage wallet,60,USD", "Reserve tin,13,USD"]
+        ))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02")
+        ))
+        try batch.validate()
+        func entry(_ ordinal: Int) throws -> Int {
+            try #require(batch.entries.firstIndex { $0.sourceOrdinal == ordinal })
+        }
+        let (expense, income, transfer) = (try entry(0), try entry(1), try entry(2))
+        #expect(batch.entries[expense].note == "two brushes")
+        #expect(batch.entries[expense].tags == "paint")
+        #expect(batch.entries[transfer].note.isEmpty)
+
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        let unrecorded = "An entry made from a file row does not carry the note and the tags that row records."
+        func refused(_ change: (inout ImportBatch) -> Void) {
+            var broken = batch
+            change(&broken)
+            #expect(throws: LedgerError.invalidImport(unrecorded)) { try store.apply(.importBatch(broken)) }
+        }
+        refused { $0.entries[expense].note = "three brushes" }
+        refused { $0.entries[income].tags = "bar" }
+        refused { $0.entries[expense].tags = "" }
+        // A row without a note makes an entry without one, and a note is taken as the file
+        // has it, padding and capitals included.
+        refused { $0.entries[transfer].note = "to the tin" }
+        refused { $0.entries[income].note = "first night " }
+        refused { $0.entries[income].note = "First night" }
+        // The two exchanged between two entries of one day.
+        refused {
+            ($0.entries[income].note, $0.entries[transfer].note) = ($0.entries[transfer].note, $0.entries[income].note)
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+
+        // As planned, the batch is taken. The note is the user's from then on: an edit
+        // changes the entry and leaves the row as it was imported.
+        try store.apply(.importBatch(batch))
+        let imported = try #require(store.snapshot.entry(batch.entries[expense].id))
+        func found(_ query: String) -> [UUID] {
+            store.snapshot.dayGroups(in: .allTime, scope: .all, settings: settings, matching: query)
+                .flatMap(\.entries).map(\.id)
+        }
+        #expect(found("brushes") == [imported.id])
+        #expect(found("PAINT") == [imported.id])
+        let rowsBefore = try store.receiptRows(changedAfter: 0)
+        try store.apply(.updateEntry(
+            imported.id,
+            EntryDraft(
+                kind: .expense, day: imported.day, accountID: imported.accountID, amount: amount("10"),
+                categoryID: imported.categoryID, note: "two brushes and a roller"
+            ),
+            revision: imported.revision
+        ))
+        #expect(store.snapshot.entry(imported.id)?.note == "two brushes and a roller")
+        #expect(store.snapshot.entry(imported.id)?.tags == "paint")
+        #expect(try store.receiptRows(changedAfter: 0) == rowsBefore)
+    }
+
     /// An import sets the default currency. A preview that took USD from an empty ledger was
     /// confirmed after another writer had made the ledger's currency JPY, and the import put
     /// USD back. The entries it brought then kept Settings from correcting that.

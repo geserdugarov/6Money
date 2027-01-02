@@ -103,6 +103,8 @@ func fixtureText(_ name: String) throws -> String {
         ))
         #expect(export.transactions.map(\.ordinal) == [1])
         #expect(export.invalidRows.map(\.ordinal) == [0, 2])
+        // The header is the file's first row, so the first transaction is on its second.
+        #expect(export.invalidRows.map(\.fileRow) == [2, 4])
         #expect(export.invalidRows.map(\.reason) == ["Expected 10 fields, found 3", "Expected 10 fields, found 3"])
         #expect(export.invalidRows.map(\.day) == [day("2024-02-06"), day("2024-02-04")])
         #expect(export.closings.map(\.name) == ["Wallet"])
@@ -120,6 +122,42 @@ func fixtureText(_ name: String) throws -> String {
     /// Rows are read by position. With the two account columns exchanged the file used to
     /// import cleanly and book its transfer backwards, and the openings worked out from the
     /// closing balances hid it.
+    /// The import preview named a row that is set aside by its ordinal among the
+    /// transactions, which counts from zero: the first one in the file was `Row 0`, which
+    /// no spreadsheet has. The row keeps its number in the file beside that ordinal.
+    @Test func setAsideRowKeepsItsRowInTheFile() throws {
+        let lines = [
+            "DATE,TYPE,FROM ACCOUNT,TO ACCOUNT / TO CATEGORY,AMOUNT,CURRENCY,AMOUNT 2,CURRENCY 2,TAGS,NOTES",
+            "03.03.2024,Expense,Jar,Props,ten,USD,10,USD,,",
+            "",
+            // One record on two lines of text: a spreadsheet shows it on one row.
+            "02.03.2024,Expense,Jar,Props,3,USD,3,USD,,\"two\nlines\"",
+            "01.03.2024,Expense,Jar",
+            ",",
+            "NAME,BALANCE,CURRENCY",
+            "Jar,7,USD",
+        ]
+        let text = lines.joined(separator: "\n") + "\n"
+        let export = try LegacyExport(data: Data(text.utf8))
+        #expect(export.transactions.map(\.ordinal) == [1])
+        #expect(export.transactions.map(\.notes) == ["two\nlines"])
+        // The header is row 1 and the blank line is row 3, so the two bad rows are 2 and 5.
+        // Their ordinals, which the receipt rows are known by, stay 0 and 2.
+        #expect(export.invalidRows.map(\.fileRow) == [2, 5])
+        #expect(export.invalidRows.map(\.ordinal) == [0, 2])
+        #expect(export.invalidRows.map(\.reason) == ["Unreadable amount “ten”", "Expected 10 fields, found 3"])
+
+        // A byte order mark and CRLF line ends number the rows the same way, and the
+        // receipt keeps the ordinals whatever the rows are called on screen.
+        let windows = try LegacyExport(data: Data(("\u{FEFF}" + text.replacingOccurrences(of: "\n", with: "\r\n")).utf8))
+        #expect(windows.invalidRows.map(\.fileRow) == [2, 5])
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-03")
+        ))
+        #expect(batch.rows.map(\.ordinal) == [0, 1, 2])
+        #expect(batch.rows.map(\.outcome) == [.skippedWithError, .applied, .skippedWithError])
+    }
+
     @Test func reorderedOrUnknownTransactionHeaderStopsTheImport() throws {
         let text = try fixtureText("legacy-ledger.csv")
         let header = "\"DATE\",\"TYPE\",\"FROM ACCOUNT\",\"TO ACCOUNT / TO CATEGORY\",\"AMOUNT\""

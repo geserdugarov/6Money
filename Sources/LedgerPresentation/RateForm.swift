@@ -38,6 +38,28 @@ public struct RateForm: Sendable, Equatable {
         self = RateForm(currency: currency, day: day, snapshot: snapshot)
     }
 
+    /// Fills the field again after the ledger refused a rate because its default currency
+    /// is another one by now, and returns what the form then says.
+    ///
+    /// The number that was typed is an amount of the earlier currency and goes. The field
+    /// takes the quote the ledger holds in the currency it has now, which is the quote the
+    /// next Save names, and stays empty where it holds none. The field was once emptied in
+    /// both cases while the form kept that quote as seen. With USD changed to JPY and a
+    /// euro rate of 150 saved somewhere else, the empty field took 120 and replaced the
+    /// 150 without a second refusal, and nobody here had been shown it.
+    public mutating func reloadAfterCurrencyChange(from snapshot: LedgerSnapshot) -> String {
+        let earlier = reportingCurrency
+        reload(from: snapshot)
+        guard reportingCurrency != earlier else {
+            // The file could not be read after the refusal, so the currency is not known.
+            return LedgerError.currencyChanged.errorDescription ?? ""
+        }
+        let changed = "The default currency was changed to \(reportingCurrency) somewhere else while this rate was open, so nothing was saved."
+        return seen == nil
+            ? "\(changed) Enter the rate in \(reportingCurrency)."
+            : "\(changed) The field now shows the rate the ledger holds in \(reportingCurrency). Check it before you change it."
+    }
+
     /// False once the currency this form quotes is the ledger's default one.
     ///
     /// The list of rates offers foreign currencies only. While the ledger has no movements

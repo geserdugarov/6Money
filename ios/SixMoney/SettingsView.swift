@@ -24,7 +24,7 @@ struct SettingsView: View {
                     NavigationLink {
                         RatesView()
                     } label: {
-                        LabeledContent("Exchange rates", value: "\(snapshot.foreignCurrencies.count)")
+                        LabeledContent("Exchange rates", value: "\(snapshot.rateCurrencies.count)")
                     }
                     NavigationLink("Categories") {
                         CategoryListView()
@@ -236,6 +236,13 @@ struct RatesView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                            if !row.hasAccount {
+                                // A rate an import saved for amounts in a currency that no
+                                // account holds.
+                                Text("No account uses \(row.currency).")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -268,7 +275,8 @@ struct RateEditView: View {
     /// Holds the field together with the quote it was filled in from, which Save names.
     @State private var form: RateForm?
     @State private var problem: String?
-    @FocusState private var focused: Bool
+    /// True while the field has the keyboard.
+    @State private var focused = false
 
     var body: some View {
         // The number is an amount of the currency the form was filled in under, which Save
@@ -289,10 +297,11 @@ struct RateEditView: View {
                     Section {
                         HStack {
                             Text("1 \(editor.currency) =")
-                            TextField("0", text: Binding(get: { form?.text ?? "" }, set: { form?.text = $0 }))
-                                .keyboardType(.decimalPad)
-                                .multilineTextAlignment(.trailing)
-                                .focused($focused)
+                            NumberField(
+                                placeholder: "0",
+                                text: Binding(get: { form?.text ?? "" }, set: { edited($0) }),
+                                label: "\(editor.currency) rate", alignsTrailing: true, focus: $focused
+                            ) { problem = $0 }
                             Text(reporting).foregroundStyle(.secondary)
                         }
                     } footer: {
@@ -338,6 +347,15 @@ struct RateEditView: View {
         .waitsForLedger()
     }
 
+    /// Takes what the field now holds. A message that nothing was pasted is over once the
+    /// field changes, as it does when one line is pasted after that.
+    private func edited(_ text: String) {
+        form?.text = text
+        if problem == NumberInput.refusal {
+            problem = nil
+        }
+    }
+
     /// Returns true when the field is done with: the rate was saved and the form is closing,
     /// or its currency takes no rate any more.
     private func save(_ command: LedgerCommand) async -> Bool {
@@ -355,10 +373,8 @@ struct RateEditView: View {
                 return true
             }
             // The next rate is entered in the ledger's default currency, over the quote it
-            // holds there.
-            form?.reload(from: model.snapshot)
-            form?.text = ""
-            problem = LedgerError.currencyChanged.errorDescription
+            // holds there. The field shows that quote, which the next Save names.
+            problem = form?.reloadAfterCurrencyChange(from: model.snapshot)
         } catch LedgerError.rateChanged {
             // Another writer saved a rate while this one was open. The field shows theirs,
             // and the next Save starts from it.

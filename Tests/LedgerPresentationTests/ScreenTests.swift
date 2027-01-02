@@ -203,6 +203,42 @@ private let gap = "\u{00A0}"
         #expect(screen([earlier]).row(for: "USD") == nil)
     }
 
+    /// An import into a dollar ledger with one GBP account valued an expense that the file
+    /// records in euros, so it asked for a GBP rate and a EUR rate and saved both. Settings
+    /// listed the currencies of the accounts, and the euro rate was on no screen.
+    @Test func ratesListEveryStoredQuote() {
+        let pounds = Account(id: UUID(), name: "Tin", currency: "GBP", icon: "bag", color: "red", position: 0)
+        let dollars = Account(id: UUID(), name: "Jar", currency: "USD", icon: "bag", color: "blue", position: 1)
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [pounds, dollars],
+            rates: [
+                Rate(currency: "CHF", day: sample.today.adding(days: 7), value: amount("1.1")),
+                Rate(currency: "EUR", day: day("2024-03-01"), value: amount("1.25")),
+                Rate(currency: "GBP", day: day("2024-03-01"), value: amount("1.5")),
+            ]
+        )
+        #expect(snapshot.foreignCurrencies == ["GBP"])
+        #expect(snapshot.rateCurrencies == ["GBP", "CHF", "EUR"])
+        let screen = RatesScreen(snapshot: snapshot, day: sample.today)
+        #expect(screen.rows == [
+            RatesScreen.Row(currency: "GBP", rate: "1,5\(gap)$", fieldText: "1,5", upcoming: nil),
+            // A quote that waits for its day is listed like one in effect.
+            RatesScreen.Row(
+                currency: "CHF", rate: nil, fieldText: "", upcoming: "1,1\(gap)$ from 9 March", hasAccount: false
+            ),
+            RatesScreen.Row(currency: "EUR", rate: "1,25\(gap)$", fieldText: "1,25", upcoming: nil, hasAccount: false),
+        ])
+        // The form opens on the stored quote and names it, as for an account's currency.
+        let form = RateForm(currency: "EUR", day: sample.today, snapshot: snapshot)
+        #expect(form.text == "1,25")
+        #expect(form.takesQuote(in: snapshot))
+
+        // The reporting currency has no quote, and a ledger without either has no rows.
+        let plain = LedgerSnapshot(ledgerID: UUID(), reportingCurrency: "USD", accounts: [dollars])
+        #expect(plain.rateCurrencies.isEmpty)
+        #expect(RatesScreen(snapshot: plain, day: sample.today).rows.isEmpty)
+    }
+
     /// Archiving the last account brought back the first-run screen, import button included,
     /// for a ledger that refuses an import.
     @Test func accountsTellAnArchivedOnlyLedgerFromAnEmptyOne() {
@@ -653,6 +689,54 @@ private let gap = "\u{00A0}"
         #expect(first.reportingCurrency == "JPY")
         first.text = "160"
         #expect(try sent(first).replacing == .quote(nil, in: "JPY"))
+    }
+
+    /// A euro rate form opens under dollars with 1,10 typed. Another writer makes the yen
+    /// the default currency and saves a euro rate of 150. The Save here is refused, and the
+    /// form then kept the 150 as the quote it had seen while its field was emptied: 120 typed
+    /// into it replaced the 150 with no second refusal.
+    @Test func rateFormShowsTheQuoteHeldInANewDefaultCurrency() throws {
+        let today = sample.today
+        let ledgerID = UUID()
+        func snapshot(_ currency: String, _ rates: [Rate] = []) -> LedgerSnapshot {
+            LedgerSnapshot(
+                ledgerID: ledgerID, reportingCurrency: currency, accounts: [sample.envelope, sample.pocket], rates: rates
+            )
+        }
+        func replaced(_ form: RateForm) throws -> ReplacedQuote {
+            guard case .setRate(_, _, _, let replacing)? = form.command else { throw CancellationError() }
+            return replacing
+        }
+        let theirs = Rate(currency: "EUR", day: today, value: amount("150"))
+
+        var form = RateForm(currency: "EUR", day: today, snapshot: snapshot("USD"))
+        form.text = "1,10"
+        let message = form.reloadAfterCurrencyChange(from: snapshot("JPY", [theirs]))
+        // The quote that the next Save names is the one in the field.
+        #expect(form.reportingCurrency == "JPY")
+        #expect(form.seen == theirs)
+        #expect(form.text == "150")
+        #expect(try replaced(form) == .quote(theirs, in: "JPY"))
+        #expect(message == "The default currency was changed to JPY somewhere else while this rate was open, so nothing was saved. The field now shows the rate the ledger holds in JPY. Check it before you change it.")
+
+        // With no quote in the new currency the field is empty, and the first rate there
+        // says that it saw none. The dollars that were typed are not carried over as yen.
+        var first = RateForm(currency: "EUR", day: today, snapshot: snapshot("USD"))
+        first.text = "1,10"
+        #expect(first.reloadAfterCurrencyChange(from: snapshot("JPY")) == "The default currency was changed to JPY somewhere else while this rate was open, so nothing was saved. Enter the rate in JPY.")
+        #expect(first.text == "")
+        #expect(first.command == nil)
+        first.text = "160"
+        #expect(try replaced(first) == .quote(nil, in: "JPY"))
+
+        // When the file could not be read after the refusal, the form knows no new currency
+        // and claims none. It starts again from the quote it opened on.
+        let opened = Rate(currency: "EUR", day: today, value: amount("1.2"))
+        var unread = RateForm(currency: "EUR", day: today, snapshot: snapshot("USD", [opened]))
+        unread.text = "1,10"
+        #expect(unread.reloadAfterCurrencyChange(from: snapshot("USD", [opened])) == LedgerError.currencyChanged.errorDescription)
+        #expect(unread.text == "1,2")
+        #expect(try replaced(unread) == .quote(opened, in: "USD"))
     }
 
     /// A euro rate form opens under dollars, and another writer makes the euro the default

@@ -531,7 +531,8 @@ public struct OverviewScreen: Sendable, Equatable {
     }
 }
 
-/// Settings' exchange rates: for each foreign currency, the quote in effect on one day.
+/// Settings' exchange rates: the quote in effect on one day, for each foreign currency an
+/// account is in and for every other currency a quote is stored for.
 ///
 /// The list, the edit field and Save all use that same day. A quote dated later is stored and
 /// not yet in effect: it does not value today's balances, so it is not what the list shows or
@@ -545,6 +546,9 @@ public struct RatesScreen: Sendable, Equatable {
         public var fieldText: String
         /// A stored quote that takes effect after the day: `1,2 $ from 2 March 2099`.
         public var upcoming: String?
+        /// False when no account is in the currency. Its quote is one an import saved for
+        /// amounts the file records in it, and the list says so.
+        public var hasAccount = true
 
         public var id: String { currency }
     }
@@ -557,7 +561,8 @@ public struct RatesScreen: Sendable, Equatable {
     public init(snapshot: LedgerSnapshot, day: LedgerDay) {
         reportingCurrency = snapshot.reportingCurrency
         self.day = day
-        rows = snapshot.foreignCurrencies.map { currency in
+        let held = Set(snapshot.accounts.map(\.currency))
+        rows = snapshot.rateCurrencies.map { currency in
             let rate = snapshot.rate(for: currency, on: day)
             func text(_ value: Amount) -> String {
                 AmountFormat.string(value, currency: snapshot.reportingCurrency, fraction: .exact)
@@ -566,7 +571,8 @@ public struct RatesScreen: Sendable, Equatable {
                 currency: currency, rate: rate.map(text), fieldText: rate.map(RatesScreen.fieldText) ?? "",
                 upcoming: snapshot.upcomingRate(for: currency, after: day).map {
                     "\(text($0.value)) from \(PeriodText.longDay($0.day, currentYear: day.year))"
-                }
+                },
+                hasAccount: held.contains(currency)
             )
         }
     }

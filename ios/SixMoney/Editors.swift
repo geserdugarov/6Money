@@ -74,8 +74,9 @@ struct AccountEditView: View {
     @State private var currency = ""
     @State private var icon = Appearance.accountIcons[0]
     @State private var color = Appearance.colors[4]
-    /// The revision of the account the fields were filled in from. Save names it, and the
-    /// ledger refuses the draft when the account has been saved again since.
+    /// The revision of the account the fields were filled in from. Save, Archive and
+    /// Restore name it, and the ledger refuses them when the account has been saved again
+    /// since.
     @State private var revision: Int?
     @State private var problem: String?
     /// Why Archive or Restore was refused. It is shown under that button, which can be a
@@ -121,10 +122,12 @@ struct AccountEditView: View {
                             }
                         }
                         Button(existing.isArchived ? "Restore account" : "Archive account") {
-                            // The action is for the account as this section reads at the tap.
-                            let shown = existing
+                            // The action is for the account the fields above were filled in
+                            // from, which is the revision Save names too.
+                            let archived = !existing.isArchived
+                            let revision = revision
                             model.start {
-                                await setArchived(!shown.isArchived, shown: shown)
+                                await setArchived(archived, id: existing.id, revision: revision)
                             }
                         }
                     } footer: {
@@ -200,17 +203,24 @@ struct AccountEditView: View {
         }
     }
 
-    /// Archives or restores the account as the section showed it, and names that revision.
-    private func setArchived(_ archived: Bool, shown: Account) async {
+    /// Archives or restores the account the fields were filled in from, and names that
+    /// revision, as Save does.
+    ///
+    /// It once named the revision of the account in the snapshot at the tap. That snapshot
+    /// can be later than the fields: a Save the ledger refused, for a name that was emptied,
+    /// reads the file again and leaves the editor open. Archive then acted on an account
+    /// that another writer had renamed or starred, under fields that still showed it as it
+    /// was before.
+    private func setArchived(_ archived: Bool, id: UUID, revision: Int?) async {
         do {
-            try await model.run(.setAccountArchived(shown.id, archived, revision: shown.revision))
+            try await model.run(.setAccountArchived(id, archived, revision: revision))
             dismiss()
         } catch LedgerError.accountChanged {
-            // Another writer saved the account since the section was drawn: it may have the
-            // star now, which archiving would clear. The model shows the ledger as it is by
-            // now, so the section reads the account as it is, and the fields start again
-            // from it as they do after a refused Save.
-            if let current = model.snapshot.account(shown.id) {
+            // Another writer saved the account since the fields were filled in: it may have
+            // the star now, which archiving would clear. The model shows the ledger as it
+            // is by now, so the section reads the account as it is, and the fields start
+            // again from it as they do after a refused Save.
+            if let current = model.snapshot.account(id) {
                 load(current)
             }
             archiveProblem = LedgerError.accountChanged.errorDescription
@@ -228,7 +238,8 @@ struct CategoryEditView: View {
     @State private var name = ""
     @State private var icon = Appearance.categoryIcons[0]
     @State private var color = Appearance.colors[0]
-    /// The revision of the category the fields were filled in from, as for an account.
+    /// The revision of the category the fields were filled in from. Save, Archive and
+    /// Restore name it, as for an account.
     @State private var revision: Int?
     @State private var problem: String?
     /// Why Archive or Restore was refused, shown under that button.
@@ -276,10 +287,12 @@ struct CategoryEditView: View {
                     }
                     Section {
                         Button(existing.isArchived ? "Restore category" : "Archive category") {
-                            // The action is for the category as this section reads at the tap.
-                            let shown = existing
+                            // The action is for the category the fields above were filled in
+                            // from, which is the revision Save names too.
+                            let archived = !existing.isArchived
+                            let revision = revision
                             model.start {
-                                await setArchived(!shown.isArchived, shown: shown)
+                                await setArchived(archived, id: existing.id, revision: revision)
                             }
                         }
                     } footer: {
@@ -362,13 +375,19 @@ struct CategoryEditView: View {
         }
     }
 
-    /// Archives or restores the category as the section showed it, as for an account.
-    private func setArchived(_ archived: Bool, shown: LedgerCore.Category) async {
+    /// Archives or restores the category the fields were filled in from, and names that
+    /// revision, as for an account.
+    ///
+    /// Saving a subcategory from this editor reads the file again and leaves the editor
+    /// open. With Food renamed to Groceries somewhere else meanwhile, the name field still
+    /// read Food, and Archive, naming the revision in the snapshot, archived Groceries with
+    /// no refusal.
+    private func setArchived(_ archived: Bool, id: UUID, revision: Int?) async {
         do {
-            try await model.run(.setCategoryArchived(shown.id, archived, revision: shown.revision))
+            try await model.run(.setCategoryArchived(id, archived, revision: revision))
             dismiss()
         } catch LedgerError.categoryChanged {
-            if let current = model.snapshot.category(shown.id) {
+            if let current = model.snapshot.category(id) {
                 load(current)
             }
             archiveProblem = LedgerError.categoryChanged.errorDescription

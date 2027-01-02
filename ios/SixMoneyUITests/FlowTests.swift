@@ -305,9 +305,13 @@ final class FlowTests: XCTestCase {
     private func setImportCurrency(_ code: String, on app: XCUIApplication) {
         let field = app.textFields["import-currency"]
         // Back to the top of the form. Further down the field can sit under the navigation
-        // bar, where it still counts as hittable and a tap does not reach it.
+        // bar, where it still counts as hittable and a tap does not reach it. The first
+        // section is told by where it is: its label never counts as hittable, so this
+        // swiped four times whatever the form showed, and a swipe down on a form that is at
+        // its top pulls the sheet. One run in nine closed the import that way.
         let top = app.staticTexts["Accounts with a closing balance"]
-        for _ in 0..<4 where !(top.exists && top.isHittable) {
+        let bar = app.navigationBars["Import from 1Money"]
+        for _ in 0..<4 where !(top.exists && top.frame.minY >= bar.frame.maxY) {
             app.swipeDown()
         }
         // A tap at the right edge puts the cursor after the code.
@@ -360,6 +364,88 @@ final class FlowTests: XCTestCase {
         assertExists(app.staticTexts["Imported 4 entries"], "The import goes through in dollars")
         app.buttons["Done"].tap()
         assertExists(app.staticTexts["17,50\(gap)$"], "The total uses the dollar rate")
+    }
+
+    /// The preview named a row it sets aside by its position among the transactions, which
+    /// counts from zero: the first transaction of the file was `Row 0`. It is row 2 of the
+    /// file, under the header.
+    @MainActor
+    func testImportNamesASkippedRowByItsRowInTheFile() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("skipped-row-\(UUID().uuidString).csv")
+        let rows = [
+            #""DATE","TYPE","FROM ACCOUNT","TO ACCOUNT / TO CATEGORY","AMOUNT","CURRENCY","AMOUNT 2","CURRENCY 2","TAGS","NOTES""#,
+            #""02.03.2024","Expense","Stage wallet","Set supplies","-3","USD","3","USD","","""#,
+            #""01.03.2024","Income","Stage wallet","Demo income","20","USD","20","USD","","""#,
+            ",", ",",
+            #""NAME","BALANCE","CURRENCY""#,
+            #""Stage wallet","20","USD""#,
+            ",",
+        ]
+        try Data(rows.joined(separator: "\n").utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let app = launch("-ephemeral", "-importFile", file.path)
+        let header = app.staticTexts.matching(
+            NSPredicate(format: "label ==[c] %@", "Rows that will be skipped (1)")
+        ).firstMatch
+        scroll(app, to: header)
+        assertExists(header, "The preview counts the row it sets aside")
+        let row = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Row ")).firstMatch
+        assertExists(row, "The preview names the row")
+        XCTAssertTrue(row.label.hasPrefix("Row 2 of the file: "), row.label)
+        assertExists(
+            app.staticTexts.matching(
+                NSPredicate(format: "label BEGINSWITH %@", "Rows are counted from the top of the file, its header row included")
+            ).firstMatch,
+            "It says how rows are counted"
+        )
+        keepScreenshot(of: app, named: "import-skipped-row")
+    }
+
+    /// `1` and `250` on two lines, pasted into an import rate, read `1 250` once the field
+    /// had put a space where the break was, and the file was valued at 1250 dollars a euro.
+    @MainActor
+    func testImportRateTakesNoPastedLines() {
+        let app = launch("-ephemeral", "-importFile", fixture("legacy-ledger.csv").path)
+        let rate = app.textFields["import-rate-EUR"]
+        assertExists(rate, "A rate is asked for the foreign currency")
+        rate.tap()
+        assertExists(app.keyboards.firstMatch, "The field takes the keyboard")
+
+        UIPasteboard.general.string = "1\n250"
+        let spot = rate.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+        let paste = app.menuItems["Paste"]
+        for _ in 0..<3 where !paste.exists {
+            spot.tap()
+            _ = paste.waitForExistence(timeout: 2)
+        }
+        assertExists(paste, "The edit menu offers Paste")
+        paste.tap()
+        let refusal = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "The text on the clipboard is more than one line")
+        ).firstMatch
+        assertExists(refusal, "The form says, with the rates, why nothing was pasted")
+        // The field that was pasted into sits right above the keyboard, and the line under
+        // it was behind the keys.
+        let keys = app.keyboards.firstMatch.frame
+        let shown = NSPredicate { _, _ in refusal.frame.maxY <= keys.minY && refusal.frame.minY > 0 }
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [expectation(for: shown, evaluatedWith: nil)], timeout: 5), .completed,
+            "The message is above the keyboard: \(refusal.frame) over \(keys)"
+        )
+        XCTAssertEqual(rate.value as? String, "0", "The field is empty: only its placeholder shows")
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Total on ")).firstMatch.exists,
+            "Nothing is totalled at a rate of 1250"
+        )
+        keepScreenshot(of: app, named: "import-rate-pasted-lines")
+
+        // A typed rate takes the message away and values the file.
+        rate.typeText("1.25")
+        XCTAssertTrue(refusal.waitForNonExistence(timeout: 5), "The message goes with the next edit")
+        let dollars = app.staticTexts["Total on 2 March 2024, 17,50\(gap)$"]
+        scroll(app, to: dollars)
+        assertExists(dollars, "The balances are totalled at the typed rate")
     }
 
     /// Cancel used to close the sheet while the import went on and saved the file afterwards.

@@ -139,6 +139,19 @@ public struct LedgerSnapshot: Sendable {
         return accounts.map(\.currency).filter { seen.insert($0).inserted }
     }
 
+    /// Currencies that need a rate or have one: the foreign account currencies, then every
+    /// other currency a quote is stored for, by code.
+    ///
+    /// A quote can be for a currency no account is in. An import saves one for each currency
+    /// it converts, and values an expense from its category-side amount: for a GBP account
+    /// with an expense the file records as euros it asks for a EUR rate and keeps it. Listed
+    /// by accounts alone, that rate was stored where no screen showed it or could change it.
+    public var rateCurrencies: [String] {
+        let needed = foreignCurrencies
+        var seen = Set(needed + [reportingCurrency])
+        return needed + rates.map(\.currency).filter { seen.insert($0).inserted }
+    }
+
     /// The native balance of every account, through `day` inclusive or through all entries.
     public func balances(through day: LedgerDay? = nil) -> [UUID: Amount] {
         var result = openings

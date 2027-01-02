@@ -124,6 +124,23 @@ final class OtherWriterTests: XCTestCase {
         }
     }
 
+    /// Pastes `text` into a field through the edit menu, where a tap near its end puts the
+    /// caret. The clipboard is the test runner's, and the Paste command is the app's.
+    @MainActor
+    private func paste(
+        _ text: String, into field: XCUIElement, on app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        UIPasteboard.general.string = text
+        let spot = field.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+        let command = app.menuItems["Paste"]
+        for _ in 0..<3 where !command.exists {
+            spot.tap()
+            _ = command.waitForExistence(timeout: 2)
+        }
+        assertExists(command, "The edit menu offers Paste", file: file, line: line)
+        command.tap()
+    }
+
     /// A wallet in dollars and one expense category, written through the other connection.
     private func walletAndFood(in other: LedgerStore) throws -> (wallet: UUID, food: UUID) {
         let wallet = try XCTUnwrap(try other.apply(.createAccount(
@@ -746,6 +763,237 @@ final class OtherWriterTests: XCTestCase {
         try other.refresh()
         XCTAssertEqual(other.snapshot.category(food)?.isArchived, true)
         XCTAssertEqual(other.snapshot.category(food)?.name, "Groceries", "The rename stands")
+    }
+
+    /// The category editor opens on Food. A subcategory is added from it while another
+    /// connection renames Food to Groceries, and saving the subcategory reads the file
+    /// again. The editor still showed Food, and Archive archived Groceries with no refusal:
+    /// it named the revision in the snapshot, not the one its fields were filled in from.
+    @MainActor
+    func testArchiveNamesTheCategoryItsEditorShows() throws {
+        let (scratch, other) = try emptyScratch()
+        let (_, food) = try walletAndFood(in: other)
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts", "-show", "settings"])
+        assertExists(button(app, "BEGINSWITH", "Default currency"), "Settings opens")
+        // The tab bar under the sheet has a Categories button too.
+        let link = app.buttons.matching(NSPredicate(format: "label == %@", "Categories")).allElementsBoundByIndex
+            .first { $0.isHittable }
+        try XCTUnwrap(link, "Settings lists the categories").tap()
+        assertExists(button(app, "BEGINSWITH", "Food"), "The category is listed")
+        button(app, "BEGINSWITH", "Food").tap()
+        let name = app.textFields["Name"]
+        assertExists(name, "The category form opens")
+        XCTAssertEqual(name.value as? String, "Food")
+
+        // A subcategory, saved from this editor after Food was renamed somewhere else.
+        // The button can lie under the lower edge of the sheet and still count as in reach.
+        let add = app.buttons["Add subcategory"]
+        app.swipeUp()
+        scroll(app, to: add)
+        add.tap()
+        assertExists(app.navigationBars["New subcategory"], "The subcategory form opens")
+        try other.apply(.updateCategory(food, CategoryDraft(kind: .expense, name: "Groceries", icon: "cart", color: "sky")))
+        let childName = try XCTUnwrap(
+            app.textFields.matching(identifier: "Name").allElementsBoundByIndex.last { $0.isHittable },
+            "The subcategory form has a name field"
+        )
+        childName.tap()
+        childName.typeText("Fruit")
+        try XCTUnwrap(
+            app.buttons.matching(identifier: "Save").allElementsBoundByIndex.last { $0.isHittable },
+            "The subcategory form has Save"
+        ).tap()
+        XCTAssertTrue(app.navigationBars["New subcategory"].waitForNonExistence(timeout: 5), "The subcategory is saved")
+        assertExists(app.buttons["Fruit"], "The editor lists the new subcategory")
+
+        let archive = app.buttons["Archive category"]
+        scroll(app, to: archive)
+        archive.tap()
+        assertExists(
+            text(app, startingWith: "This category was changed somewhere else"), "The editor says why nothing was archived"
+        )
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.category(food)?.isArchived, false, "The renamed category was not archived")
+        XCTAssertEqual(other.snapshot.category(food)?.name, "Groceries")
+        keepScreenshot(of: app, named: "category-archive-after-subcategory")
+        for _ in 0..<4 where !(name.exists && name.isHittable) {
+            app.swipeDown()
+        }
+        XCTAssertEqual(name.value as? String, "Groceries", "The editor shows the category as it is now")
+
+        // Archive again, for the category as the editor shows it now.
+        scroll(app, to: archive)
+        archive.tap()
+        XCTAssertTrue(archive.waitForNonExistence(timeout: 5), "The editor closes")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.category(food)?.isArchived, true)
+        XCTAssertEqual(other.snapshot.subcategories(of: food, includeArchived: true).map(\.name), ["Fruit"])
+    }
+
+    /// The rate form opens on the euro under dollars, and 1,10 is typed. Another connection
+    /// makes the yen the default currency and saves a euro rate of 150. Save is refused, and
+    /// the form then took the 150 as seen while it emptied its field: 120 typed there
+    /// replaced the 150 with no second refusal, and nobody here had been shown it.
+    @MainActor
+    func testRateEditorShowsTheQuoteHeldInANewDefaultCurrency() throws {
+        let (scratch, other) = try emptyScratch()
+        let today = LedgerDay.today()
+        for (name, currency) in [("Pocket", "EUR"), ("Envelope", "USD")] {
+            try other.apply(.createAccount(AccountDraft(name: name, currency: currency, icon: "banknote", color: "green")))
+        }
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts", "-show", "settings"])
+        let rates = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Exchange rates")).firstMatch
+        assertExists(rates, "Settings opens")
+        rates.tap()
+        let row = button(app, "BEGINSWITH", "1 EUR")
+        assertExists(row, "The euro is listed")
+        row.tap()
+        let field = app.textFields.firstMatch
+        assertExists(field, "The rate form opens")
+        field.typeText("1,10")
+        XCTAssertEqual(field.value as? String, "1,10")
+
+        try other.apply(.setReportingCurrency("JPY"))
+        try other.apply(.setRate(currency: "EUR", day: today, value: Amount(150)))
+        app.buttons["Save"].tap()
+        // The whole sentence is longer than a query by identifier may be.
+        let refusal = text(app, startingWith: "The default currency was changed to JPY somewhere else while this rate was open")
+        assertExists(refusal, "The form says why nothing was saved")
+        XCTAssertTrue(
+            refusal.label.hasSuffix("The field now shows the rate the ledger holds in JPY. Check it before you change it."),
+            refusal.label
+        )
+        XCTAssertEqual(field.value as? String, "150", "The field shows the rate that the next Save replaces")
+        assertExists(app.staticTexts["JPY"], "The field is in yen now")
+        keepScreenshot(of: app, named: "rate-held-in-new-default-currency")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.rate(for: "EUR", on: today), Amount(150), "The rate saved elsewhere stands")
+
+        // A rate entered over the one now shown is saved.
+        field.typeText(",5")
+        app.buttons["Save"].tap()
+        assertExists(
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "1 EUR", "150,5\(gap)¥")).firstMatch,
+            "The list shows the rate that was saved"
+        )
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.rate(for: "EUR", on: today), try amount("150.5"))
+    }
+
+    /// The ledger holds a euro rate and no account in euros, as after an import that
+    /// converted a category amount recorded in euros. The list had a row for each currency
+    /// an account is in, so that rate was on no screen and could not be changed.
+    @MainActor
+    func testRatesListAQuoteNoAccountUses() throws {
+        let (scratch, other) = try emptyScratch()
+        let today = LedgerDay.today()
+        try other.apply(.createAccount(AccountDraft(name: "Envelope", currency: "USD", icon: "banknote", color: "green")))
+        try other.apply(.setRate(currency: "EUR", day: today, value: try amount("1.1")))
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts", "-show", "settings"])
+        let rates = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Exchange rates")).firstMatch
+        assertExists(rates, "Settings opens")
+        XCTAssertTrue(rates.label.hasSuffix("1"), "Settings counts the stored rate: \(rates.label)")
+        rates.tap()
+        let row = button(app, "BEGINSWITH", "1 EUR")
+        assertExists(row, "The euro is listed")
+        XCTAssertTrue(row.label.contains("1,1\(gap)$"), row.label)
+        XCTAssertTrue(row.label.contains("No account uses EUR."), row.label)
+        keepScreenshot(of: app, named: "rate-without-an-account")
+
+        // The row opens the rate, which can be changed like any other.
+        row.tap()
+        let field = app.textFields.firstMatch
+        assertExists(field, "The rate form opens")
+        XCTAssertEqual(field.value as? String, "1,1")
+        field.typeText("5")
+        app.buttons["Save"].tap()
+        assertExists(
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "1 EUR", "1,15\(gap)$")).firstMatch,
+            "The list shows the changed rate"
+        )
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.rate(for: "EUR", on: today), try amount("1.15"))
+    }
+
+    /// `1` and `250` on two lines were pasted into the rate field. The field has one line,
+    /// and the system put a space where the break was before the app read its text: `1 250`
+    /// is how a grouped 1250 is written, and Save stored a rate of 1250. The Balance field
+    /// took a pasted balance the same way.
+    @MainActor
+    func testPastedLinesAreNotJoinedIntoOneNumber() throws {
+        let (scratch, other) = try emptyScratch()
+        let today = LedgerDay.today()
+        var pocket: UUID?
+        for (name, currency) in [("Pocket", "EUR"), ("Envelope", "USD")] {
+            let id = try other.apply(.createAccount(AccountDraft(name: name, currency: currency, icon: "banknote", color: "green")))
+            pocket = pocket ?? id
+        }
+        let account = try XCTUnwrap(pocket)
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts", "-show", "settings"])
+        let rates = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Exchange rates")).firstMatch
+        assertExists(rates, "Settings opens")
+        rates.tap()
+        let row = button(app, "BEGINSWITH", "1 EUR")
+        assertExists(row, "The euro is listed")
+        row.tap()
+        let field = app.textFields.firstMatch
+        assertExists(field, "The rate form opens")
+        assertExists(app.keyboards.firstMatch, "The field takes the keyboard")
+        XCTAssertEqual(field.value as? String, "0", "The field is empty: only its placeholder shows")
+
+        paste("1\n250", into: field, on: app)
+        let refusal = text(app, startingWith: "The text on the clipboard is more than one line")
+        assertExists(refusal, "The form says why nothing was pasted")
+        XCTAssertTrue(refusal.label.hasSuffix("Nothing was pasted."), refusal.label)
+        XCTAssertEqual(field.value as? String, "0", "The two lines were not put in as 1 250")
+        keepScreenshot(of: app, named: "rate-pasted-lines")
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["Enter a number, such as 1,25."], "An empty field is no rate")
+        try other.refresh()
+        XCTAssertTrue(other.snapshot.rates.isEmpty, "No rate was saved")
+
+        // One line copied with the break that ends it is one number, grouped or not. It
+        // goes in, and the message about the paste before it goes away.
+        paste("1\n250", into: field, on: app)
+        assertExists(refusal, "The form says it again")
+        paste("1 250,5\n", into: field, on: app)
+        let pasted = NSPredicate(format: "value == %@", "1 250,5")
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [expectation(for: pasted, evaluatedWith: field)], timeout: 5), .completed,
+            "The line is pasted without its break: \((field.value as? String ?? "").debugDescription)"
+        )
+        XCTAssertTrue(refusal.waitForNonExistence(timeout: 5), "Nothing says that nothing was pasted")
+        app.buttons["Save"].tap()
+        assertExists(
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "1 EUR", "1\(gap)250,5\(gap)$")).firstMatch,
+            "The list shows the pasted rate"
+        )
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.rate(for: "EUR", on: today), try amount("1250.5"))
+
+        // The Balance field reads a pasted balance the same way.
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["Done"].tap()
+        button(app, "BEGINSWITH", "Pocket, ").tap()
+        app.buttons["account-action-Balance"].tap()
+        let balance = app.textFields["Actual balance"]
+        assertExists(balance, "The Balance sheet opens")
+        assertExists(app.keyboards.firstMatch, "The field takes the keyboard")
+        XCTAssertEqual(balance.value as? String, "0")
+        balance.typeText(XCUIKeyboardKey.delete.rawValue)
+        paste("1\n250", into: balance, on: app)
+        assertExists(text(app, startingWith: "The text on the clipboard is more than one line"), "The sheet says why nothing was pasted")
+        XCTAssertEqual(balance.value as? String, "Actual balance", "The field is empty and shows its placeholder")
+        keepScreenshot(of: app, named: "balance-pasted-lines")
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["Enter a number, such as 1250,50."], "An empty field is no balance")
+        try other.refresh()
+        XCTAssertTrue(other.snapshot.entries.isEmpty, "No correction was posted")
+        XCTAssertEqual(other.snapshot.balance(of: account), .zero)
     }
 
     /// A transfer ran from an archived account to an active one, both named Pocket in USD.

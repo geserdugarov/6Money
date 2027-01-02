@@ -320,7 +320,8 @@ struct BalanceSheet: View {
     /// Holds the field and the day together, so the field can follow the day while untouched.
     @State private var form: BalanceForm?
     @State private var problem: String?
-    @FocusState private var focused: Bool
+    /// True while the field has the keyboard.
+    @State private var focused = false
 
     /// The picker shows the form's own day, which is the day Save sends.
     ///
@@ -345,9 +346,12 @@ struct BalanceSheet: View {
             Form {
                 Section {
                     HStack {
-                        TextField("Actual balance", text: Binding(get: { form?.text ?? "" }, set: { form?.text = $0 }))
-                            .keyboardType(.numbersAndPunctuation)
-                            .focused($focused)
+                        NumberField(
+                            placeholder: "Actual balance",
+                            text: Binding(get: { form?.text ?? "" }, set: { edited($0) }),
+                            label: "Actual balance", keyboard: .numbersAndPunctuation,
+                            identifier: "Actual balance", focus: $focused
+                        ) { problem = $0 }
                         Text(CurrencySymbol.symbol(for: account?.currency ?? ""))
                             .foregroundStyle(.secondary)
                     }
@@ -400,6 +404,15 @@ struct BalanceSheet: View {
             }
         }
         .waitsForLedger()
+    }
+
+    /// Takes what the field now holds. A message that nothing was pasted is over once the
+    /// field changes, as it does when one line is pasted after that.
+    private func edited(_ text: String) {
+        form?.text = text
+        if problem == NumberInput.refusal {
+            problem = nil
+        }
     }
 
     /// Returns true when the balance was saved and the sheet is closing.

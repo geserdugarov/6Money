@@ -251,7 +251,8 @@ public struct EntryForm: Sendable, Equatable {
     /// into that amount drops what is held here, and a choice of account that brings the
     /// second field back fills it from the one amount. So the field never shows the amount
     /// the transfer was opened with beside a new one. While no key has been typed and the
-    /// one amount is empty, what is held here comes back as it was.
+    /// one amount is empty, what is held here comes back as it was. Emptied in any other
+    /// way, it stays empty until it is entered: see `oneAmountIsTyped`.
     public var counterAmount: Keypad
     public var note: String
     public var activeField: Field = .amount
@@ -269,6 +270,18 @@ public struct EntryForm: Sendable, Equatable {
     /// of 10 from A that arrives as 9 on B, sent from C, then from B, then to A, came back
     /// as 10 sent and 9 received, where reversing it in one step sends 9 and receives 10.
     private var counterAmountAccountID: UUID?
+    /// True while a transfer shows one amount for both sides and a key has been typed into
+    /// it there. That key entered what both accounts move, so it dropped the received
+    /// amount held out of sight, and a choice of account that brings a stored transfer back
+    /// to its own two accounts hands the one amount to the second field.
+    ///
+    /// A received amount can be empty without that key: the receiving account was one in
+    /// another currency for a while, a currency changed somewhere else, or the field's own
+    /// keys erased it. The one amount is then only what the source sends, as it was before,
+    /// and the second field comes back empty and is asked for. An imported transfer of 10
+    /// that arrives as 9, sent to a euro account, then to a third dollar account and back,
+    /// read 10 sent and 10 received with no key typed, and Save took it.
+    private var oneAmountIsTyped = false
     /// The default currency when the amount was typed or stored. Income, an expense and an
     /// adjustment are valued in it as they are saved. When another writer changes it, the
     /// amount was entered for a valuation that no longer applies and is not carried over. A
@@ -375,6 +388,7 @@ public struct EntryForm: Sendable, Equatable {
         counterAmount = Keypad()
         counterAmountCurrency = nil
         counterAmountAccountID = nil
+        oneAmountIsTyped = false
         activeField = .amount
     }
 
@@ -437,7 +451,10 @@ public struct EntryForm: Sendable, Equatable {
     /// to 250 and then sent from a euro account showed 100 USD as received, and saved it.
     /// `replacing` is false where the choice returns a stored transfer to its own two
     /// accounts. The amount it stored as received is then still the one to show, unless a
-    /// key has been typed since.
+    /// key has been typed into the one amount since. Only that key makes the one amount
+    /// the received one as well. A second field that is empty for another reason, as after
+    /// a receiving account in another currency, stays empty: the one amount was never
+    /// entered for it, and the form asks for what arrives.
     ///
     /// An empty amount replaces nothing. A key that empties the one amount drops the amount
     /// held here as it is typed. The amount is also emptied without a key, when the source
@@ -447,10 +464,24 @@ public struct EntryForm: Sendable, Equatable {
     private mutating func receive(
         _ shared: (amount: Keypad, currency: String)?, replacing: Bool, in snapshot: LedgerSnapshot
     ) {
-        guard let shared, needsCounterAmount(in: snapshot), shared.currency == counterCurrency(in: snapshot),
-              counterAmount.isEmpty || (replacing && !shared.amount.isEmpty) else { return }
+        defer { settleOneAmount(in: snapshot) }
+        guard let shared, needsCounterAmount(in: snapshot), shared.currency == counterCurrency(in: snapshot) else {
+            return
+        }
+        // Sent from another currency, the transfer still delivers the one amount it showed.
+        // Back between its own accounts, it does so only where that amount was typed.
+        guard replacing ? counterAmount.isEmpty || !shared.amount.isEmpty : counterAmount.isEmpty && oneAmountIsTyped else {
+            return
+        }
         counterAmount = shared.amount
         counterAmountCurrency = shared.currency
+    }
+
+    /// Ends what `oneAmountIsTyped` says once the form no longer shows that one amount.
+    private mutating func settleOneAmount(in snapshot: LedgerSnapshot) {
+        if !showsOneAmount(in: snapshot) {
+            oneAmountIsTyped = false
+        }
     }
 
     /// A new source can reuse the keypad only when it has the currency the amount is in.
@@ -569,7 +600,9 @@ public struct EntryForm: Sendable, Equatable {
         }
         if dropped {
             activeField = .amount
+            oneAmountIsTyped = false
         }
+        settleOneAmount(in: snapshot)
         return dropped
     }
 
@@ -582,6 +615,7 @@ public struct EntryForm: Sendable, Equatable {
         amountCurrency = currency(in: snapshot)
         counterAmountCurrency = counterCurrency(in: snapshot)
         reportingCurrency = snapshot.reportingCurrency
+        oneAmountIsTyped = false
         activeField = .amount
     }
 
@@ -598,6 +632,7 @@ public struct EntryForm: Sendable, Equatable {
             // that is held out of sight is from before the key, and goes.
             if showsOneAmount(in: snapshot) {
                 counterAmount = Keypad()
+                oneAmountIsTyped = true
             }
         }
     }

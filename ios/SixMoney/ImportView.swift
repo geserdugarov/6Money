@@ -36,6 +36,12 @@ struct ImportView: View {
     /// Each typed rate belongs to the default currency it was typed for. Another default
     /// currency starts with empty fields.
     @State private var rates = RateInputs()
+    /// Why text pasted into a rate field was refused. It is shown with the rates, which can
+    /// be a screen away from the Import button and its message. The form scrolls to it: the
+    /// field that was pasted into sits right above the keyboard, and a line under the field
+    /// is behind the keys.
+    @State private var rateProblem: String?
+    private static let rateProblemRow = "rate-problem"
     @State private var problem: String?
     @State private var imported: Int?
     /// The import being prepared. Cancel stops it before it saves.
@@ -46,30 +52,38 @@ struct ImportView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                if let imported {
-                    finished(imported)
-                } else if !model.snapshot.acceptsImport {
-                    Section {
-                        Text("An import needs an empty ledger. Export a copy if you want to keep what is here, then use Delete all data in Settings and import again.")
+            ScrollViewReader { form in
+                Form {
+                    if let imported {
+                        finished(imported)
+                    } else if !model.snapshot.acceptsImport {
+                        Section {
+                            Text("An import needs an empty ledger. Export a copy if you want to keep what is here, then use Delete all data in Settings and import again.")
+                        }
+                    } else if let export {
+                        summary(export)
+                        options(export)
+                            .disabled(isImporting)
+                    } else {
+                        Section {
+                            Text("In 1Money, export your data as a CSV file and save it to Files or iCloud Drive. Then choose that file here.")
+                            Button(isReading ? "Reading…" : "Choose CSV file") {
+                                showsPicker = true
+                            }
+                            .disabled(isReading)
+                        } footer: {
+                            if let problem {
+                                Text(problem).foregroundStyle(Theme.expense)
+                            } else {
+                                Text("The file is read on this iPhone. Nothing is uploaded.")
+                            }
+                        }
                     }
-                } else if let export {
-                    summary(export)
-                    options(export)
-                        .disabled(isImporting)
-                } else {
-                    Section {
-                        Text("In 1Money, export your data as a CSV file and save it to Files or iCloud Drive. Then choose that file here.")
-                        Button(isReading ? "Reading…" : "Choose CSV file") {
-                            showsPicker = true
-                        }
-                        .disabled(isReading)
-                    } footer: {
-                        if let problem {
-                            Text(problem).foregroundStyle(Theme.expense)
-                        } else {
-                            Text("The file is read on this iPhone. Nothing is uploaded.")
-                        }
+                }
+                .onChange(of: rateProblem) { _, problem in
+                    guard problem != nil else { return }
+                    withAnimation {
+                        form.scrollTo(ImportView.rateProblemRow, anchor: .bottom)
                     }
                 }
             }
@@ -141,7 +155,9 @@ struct ImportView: View {
         if !preview.invalidRows.isEmpty {
             Section {
                 ForEach(preview.invalidRows.prefix(5), id: \.ordinal) { row in
-                    Text("Row \(row.ordinal): \(row.reason)")
+                    // The row as a spreadsheet numbers it. The ordinal the receipt keeps
+                    // counts transactions from zero, and named the first one `Row 0`.
+                    Text("Row \(row.fileRow) of the file: \(row.reason)")
                         .font(.footnote)
                 }
                 if preview.invalidRows.count > 5 {
@@ -152,7 +168,7 @@ struct ImportView: View {
             } header: {
                 Text("Rows that will be skipped (\(preview.invalidRows.count))")
             } footer: {
-                Text("Skipped rows are kept in the import record. Balances are still matched to the closing table.")
+                Text("Rows are counted from the top of the file, its header row included, as a spreadsheet numbers them. Skipped rows are kept in the import record. Balances are still matched to the closing table.")
             }
         }
     }
@@ -201,15 +217,25 @@ struct ImportView: View {
                 ForEach(required, id: \.self) { code in
                     HStack {
                         Text("1 \(code) =")
-                        TextField("0", text: Binding(
-                            get: { rates.text(for: code, in: reportingCurrency) },
-                            set: { rates.setText($0, for: code, in: reportingCurrency) }
-                        ))
-                        .keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing)
-                        .accessibilityIdentifier("import-rate-\(code)")
+                        NumberField(
+                            placeholder: "0",
+                            text: Binding(
+                                get: { rates.text(for: code, in: reportingCurrency) },
+                                set: {
+                                    rates.setText($0, for: code, in: reportingCurrency)
+                                    rateProblem = nil
+                                }
+                            ),
+                            label: "\(code) rate", alignsTrailing: true, identifier: "import-rate-\(code)"
+                        ) { rateProblem = $0 }
                         Text(reportingCurrency).foregroundStyle(.secondary)
                     }
+                }
+                if let rateProblem {
+                    Text(rateProblem)
+                        .font(.footnote)
+                        .foregroundStyle(Theme.expense)
+                        .id(ImportView.rateProblemRow)
                 }
             } header: {
                 Text("Exchange rates")

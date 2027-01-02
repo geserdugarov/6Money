@@ -62,7 +62,14 @@ public struct LegacyExport: Sendable {
     }
 
     public struct InvalidRow: Error, Sendable, Equatable {
+        /// Zero-based position among the file's transaction records, as for a transaction.
+        /// The receipt row is known by it, and it names no row a person can look up.
         public var ordinal: Int
+        /// The record's number in the file, from 1: the header is record 1, and a blank
+        /// line counts. That is the row a spreadsheet shows the record on, so it is what
+        /// the import preview names. Shown there, the ordinal called the first transaction
+        /// `Row 0`.
+        public var fileRow: Int
         public var source: [String]
         public var reason: String
         /// The row's day when its date field is readable, whatever else is wrong with it.
@@ -86,10 +93,12 @@ public struct LegacyExport: Sendable {
 
     public init(data: Data) throws {
         fileDigest = ImportIdentity.sha256Hex(data)
-        let records = try CSVReader.records(data).filter { record in
-            record.contains { !$0.isEmpty }
-        }
-        guard let first = records.first else { throw LegacyExportError.noTables }
+        // Each record keeps its number in the file. Blank records are passed over and
+        // still counted, as a spreadsheet numbers its rows.
+        let records = try CSVReader.records(data).enumerated()
+            .map { (fileRow: $0.offset + 1, fields: $0.element) }
+            .filter { record in record.fields.contains { !$0.isEmpty } }
+        guard let first = records.first?.fields else { throw LegacyExportError.noTables }
 
         var inClosingTable: Bool
         switch first.count {
@@ -114,7 +123,7 @@ public struct LegacyExport: Sendable {
         }
         var ordinal = 0
 
-        for record in records.dropFirst() {
+        for (fileRow, record) in records.dropFirst() {
             if !inClosingTable, LegacyExport.isOutsideTransactionTable(record) {
                 // The closing table starts here, so this record has to be its header. The header
                 // may have been lost, which would make this the first balance. It may also carry
@@ -127,7 +136,7 @@ public struct LegacyExport: Sendable {
             if inClosingTable {
                 closings.append(try LegacyExport.closing(record, ordinal: closings.count))
             } else {
-                switch LegacyExport.transaction(record, ordinal: ordinal) {
+                switch LegacyExport.transaction(record, ordinal: ordinal, fileRow: fileRow) {
                 case .success(let transaction): transactions.append(transaction)
                 case .failure(let invalid): invalidRows.append(invalid)
                 }
@@ -185,7 +194,9 @@ public struct LegacyExport: Sendable {
 
     /// Reads one row through the ledger's own decoder of a record. The ledger reads the
     /// fields a receipt row keeps through it again, and holds the row and its entry to them.
-    private static func transaction(_ record: [String], ordinal: Int) -> Result<Transaction, InvalidRow> {
+    private static func transaction(
+        _ record: [String], ordinal: Int, fileRow: Int
+    ) -> Result<Transaction, InvalidRow> {
         switch LegacyRecord.decode(record) {
         case .success(let decoded):
             return .success(Transaction(
@@ -198,7 +209,7 @@ public struct LegacyExport: Sendable {
         case .failure(let unreadable):
             // A row that is set aside keeps its day when the date field reads as one.
             return .failure(InvalidRow(
-                ordinal: ordinal, source: record, reason: unreadable.reason,
+                ordinal: ordinal, fileRow: fileRow, source: record, reason: unreadable.reason,
                 day: record.first.flatMap(LedgerDay.init(legacyCSV:))
             ))
         }

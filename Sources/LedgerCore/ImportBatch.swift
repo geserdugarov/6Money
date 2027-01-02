@@ -50,8 +50,9 @@ extension ImportBatch {
     /// here: every file row carries the day of its own date field and keeps to the cutoff
     /// day, an applied row and its entry name each other, the fields that row keeps read as
     /// a record the file decoder takes and are the ones its fingerprint was made from, the
-    /// entry moves what those fields record, the income or expense made from a row is worth
-    /// what that row records, each account reaches the closing balance the receipt records
+    /// entry moves what those fields record and carries their note and tags, the income or
+    /// expense made from a row is worth what that row records, each account reaches the
+    /// closing balance the receipt records
     /// for it, and closing balances come with an opening value that, with the entries, makes
     /// what they are worth.
     ///
@@ -302,6 +303,15 @@ extension ImportBatch {
                 // is worked out from it.
                 guard moves(entry, recorded) else {
                     throw invalid("An entry made from a file row does not carry the type, the amounts and the currencies that row records.")
+                }
+                // The note and the tags are the row's last two fields. Nothing maps them on
+                // the way in, as it can an account label, so the entry starts with them as
+                // the file has them. Search finds an entry by both: with either changed in
+                // the batch, and every amount as it was, the entry was committed under text
+                // its own receipt row does not record. An edit after the import changes
+                // the entry and leaves the row, and does not pass through here.
+                guard entry.note == recorded.notes, entry.tags == recorded.tags else {
+                    throw invalid("An entry made from a file row does not carry the note and the tags that row records.")
                 }
                 // Income and an expense are then valued the way the import values a row:
                 // the second amount where the file records it in the default currency,
