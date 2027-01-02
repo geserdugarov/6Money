@@ -244,9 +244,16 @@ public final class LedgerStore {
             )
             return nil
 
-        case .setDefaultAccount(let id):
+        case .setDefaultAccount(let id, let revision):
             guard let account = snapshot.account(id) else { throw LedgerError.unknownAccount }
             guard !account.isArchived else { throw LedgerError.accountArchived }
+            // The star was tapped beside one revision of the account. If the account was
+            // saved again since, every new entry would start on an account that nobody has
+            // seen here as it is: a euro account renamed and moved to dollars by another
+            // writer was made the default one from a sheet that still showed the euros.
+            guard (revision ?? self.snapshot.account(id)?.revision) == account.revision else {
+                throw LedgerError.accountChanged
+            }
             try database.run(
                 "UPDATE account SET is_default = 0, revision = \(LedgerStore.nextRevision), change_seq = ? WHERE is_default = 1 AND id <> ?",
                 [.integer(change), .text(id.sqlText)]

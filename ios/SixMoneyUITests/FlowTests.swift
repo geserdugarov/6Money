@@ -625,6 +625,61 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Choose CSV file"].exists, "Another file can be chosen")
     }
 
+    /// The period sheet holds the days its pickers show as ledger days, and its buttons
+    /// send those: a day picked in the calendar, the same day when the picker opens on it
+    /// again, and the range that opens on it at both ends.
+    @MainActor
+    func testPeriodSheetSendsTheDaysItsPickersShow() throws {
+        let app = launch("-demo", "-tab", "transactions")
+        let months = [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
+        ]
+        let today = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: Date())
+        let (year, month, day) = (try XCTUnwrap(today.year), try XCTUnwrap(today.month), try XCTUnwrap(today.day))
+        // The 15th of last month, as the sheet and the period chip read it.
+        let pickedMonth = months[(month + 10) % 12]
+        let pickedYear = month == 1 ? year - 1 : year
+        let picked = "15 \(pickedMonth)" + (pickedYear == year ? "" : " \(pickedYear)")
+        let period = app.buttons["Period"]
+
+        period.tap()
+        app.buttons["Today, \(day) \(months[month - 1])"].tap()
+        XCTAssertEqual(period.value as? String, "TODAY")
+
+        // The picker opens on today. The calendar is turned back a month, and the 15th picked.
+        period.tap()
+        app.buttons["Select day"].tap()
+        assertExists(app.buttons["Previous Month"], "The calendar opens")
+        app.buttons["Previous Month"].tap()
+        let fifteenth = app.datePickers.buttons.matching(NSPredicate(format: "label MATCHES %@", ".*\\b15\\b.*"))
+            .allElementsBoundByIndex.first { $0.isHittable }
+        try XCTUnwrap(fifteenth, "The calendar shows the 15th").tap()
+        keepScreenshot(of: app, named: "period-sheet-day-picked")
+        app.buttons["Show this day"].tap()
+        XCTAssertEqual(period.value as? String, picked.uppercased())
+
+        // The sheet names that day, and the picker opens on it: sent again as it is shown,
+        // it is the same day.
+        period.tap()
+        let tile = app.buttons["Select day, \(picked)"]
+        assertExists(tile, "The sheet names the picked day")
+        XCTAssertTrue(tile.isSelected)
+        tile.tap()
+        assertExists(app.buttons["Show this day"], "The day picker opens")
+        app.buttons["Show this day"].tap()
+        XCTAssertEqual(period.value as? String, picked.uppercased())
+
+        // The range opens on the day in effect at both ends.
+        period.tap()
+        button(app, startingWith: "Select range").tap()
+        assertExists(app.buttons["Show this range"], "The range pickers open")
+        app.buttons["Show this range"].tap()
+        XCTAssertEqual(
+            period.value as? String, "15 \u{2013} 15 \(pickedMonth.prefix(3)) \(pickedYear)".uppercased()
+        )
+    }
+
     @MainActor
     func testSearchAndPeriod() {
         let app = launch("-demo", "-tab", "transactions")

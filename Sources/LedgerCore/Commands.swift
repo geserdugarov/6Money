@@ -120,21 +120,25 @@ public struct ReplacedValuation: Sendable, Equatable {
 
 /// Every change to a ledger. The store commits each one in a single transaction.
 ///
-/// A command that replaces, archives or removes a record takes a `revision`: the revision the
-/// record had when its editor, or the row the command was sent from, was filled in from it.
-/// Left out, it is the revision in the store's published snapshot, which is what the caller
-/// last saw. A record saved again since then is left as it is and the command fails, with
-/// `accountChanged`, `categoryChanged` or `entryChanged`. A rate names the quote it takes
-/// over from in the same way, and fails with `rateChanged`. The default currency names the
-/// one it replaces, and fails with `reportingCurrencyChanged`. An import sets the default
-/// currency and saves rates, and names both in the same ways.
+/// A command that replaces, archives, stars or removes a record takes a `revision`: the
+/// revision the record had when its editor, or the row the command was sent from, was filled
+/// in from it. Left out, it is the revision in the store's published snapshot, which is what
+/// the caller last saw. A record saved again since then is left as it is and the command
+/// fails, with `accountChanged`, `categoryChanged` or `entryChanged`. A rate names the quote
+/// it takes over from in the same way, and fails with `rateChanged`. The default currency
+/// names the one it replaces, and fails with `reportingCurrencyChanged`. An import sets the
+/// default currency and saves rates, and names both in the same ways.
 public enum LedgerCommand: Sendable {
     case createAccount(AccountDraft)
     /// Replaces an account's name, currency, icon and color with a draft. A draft that changes
     /// only the icon repeats the name and currency its editor loaded, and would otherwise put
     /// those back over a newer rename or change of currency.
     case updateAccount(UUID, AccountDraft, revision: Int? = nil)
-    case setDefaultAccount(UUID)
+    /// Gives an account the star, which a new entry starts on. The button that sends this
+    /// was drawn from one revision of the account, and the command names it: an account
+    /// that another writer has renamed, or moved to another currency, since is not made the
+    /// default account by a screen that still showed it as it was.
+    case setDefaultAccount(UUID, revision: Int? = nil)
     /// Archives or restores an account. Archiving clears its star. The button that sends
     /// this was drawn from one revision of the account, and the command names it: an
     /// account that another writer has starred or restored since is not archived, with its
@@ -215,7 +219,7 @@ public enum LedgerError: Error, Equatable, Sendable {
     /// it was shown where the delete was sent from.
     case entryChanged
     /// The account was saved again after the draft that would replace it was started, or
-    /// after it was shown where its archive action was sent from.
+    /// after it was shown where its archive action or its star was sent from.
     case accountChanged
     /// The category was saved again after the draft that would replace it was started, or
     /// after it was shown where its archive action was sent from.

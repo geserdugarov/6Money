@@ -279,6 +279,60 @@ final class FirstFailure: @unchecked Sendable {
         #expect(writer.snapshot.accounts.filter(\.isDefault).map(\.id) == [first])
     }
 
+    /// An account's sheet shows Tin in euros, and another connection renames the account and
+    /// moves it to dollars. The star, tapped on the sheet as it was, checked only that the
+    /// account was active: every new entry then started on an account that nobody had seen
+    /// there as it is.
+    @Test func staleStarLeavesANewerAccountWithoutIt() throws {
+        let ledger = try TemporaryLedger()
+        let sheet = try ledger.open()
+        let envelope = try addAccount(sheet, "Envelope", "USD")
+        let tin = try addAccount(sheet, "Tin", "EUR")
+        // What the sheet shows from the moment it opens.
+        let shown = try #require(sheet.snapshot.account(tin))
+        #expect(!shown.isDefault)
+        #expect(sheet.snapshot.defaultAccount?.id == envelope)
+
+        let other = try ledger.open()
+        try other.apply(.updateAccount(tin, AccountDraft(name: "Travel", currency: "USD", icon: "banknote", color: "green")))
+        let saved = try other.changeSequence()
+
+        // The store has not read the change, and names the revision it last published.
+        #expect(throws: LedgerError.accountChanged) { try sheet.apply(.setDefaultAccount(tin)) }
+        #expect(throws: LedgerError.accountChanged) { try sheet.apply(.setDefaultAccount(tin, revision: shown.revision)) }
+        // A command about something else brings it up to date. The sheet still shows the
+        // first revision, and only what the star names tells that.
+        _ = try addCategory(sheet, .expense, "Books")
+        #expect(sheet.snapshot.account(tin)?.name == "Travel")
+        #expect(throws: LedgerError.accountChanged) { try sheet.apply(.setDefaultAccount(tin, revision: shown.revision)) }
+        #expect(throws: LedgerError.accountChanged) { try sheet.apply(.setDefaultAccount(tin, revision: 99)) }
+        #expect(try other.changeSequence() == saved + 1)
+        var kept = try ledger.open().snapshot
+        #expect(kept.defaultAccount?.id == envelope, "The star stays where it was")
+        #expect(kept.account(tin)?.revision == shown.revision + 1)
+        #expect(kept.account(envelope)?.revision == 1)
+
+        // From the account as it is, the star moves, and both accounts are saved again.
+        let current = try #require(kept.account(tin)).revision
+        try sheet.apply(.setDefaultAccount(tin, revision: current))
+        kept = try ledger.open().snapshot
+        #expect(kept.accounts.filter(\.isDefault).map(\.id) == [tin])
+        #expect(kept.account(tin)?.revision == current + 1)
+        #expect(kept.account(envelope)?.revision == 2)
+        // The star it has already is named in the same way, and changes nothing.
+        #expect(throws: LedgerError.accountChanged) { try sheet.apply(.setDefaultAccount(tin, revision: current)) }
+        try sheet.apply(.setDefaultAccount(tin, revision: current + 1))
+        kept = try ledger.open().snapshot
+        #expect(kept.accounts.filter(\.isDefault).map(\.id) == [tin])
+        #expect(kept.account(tin)?.revision == current + 1)
+
+        // An archived account is refused as one, whichever revision the star names.
+        try other.refresh()
+        try other.apply(.setAccountArchived(envelope, true))
+        #expect(throws: LedgerError.accountArchived) { try sheet.apply(.setDefaultAccount(envelope, revision: 2)) }
+        #expect(throws: LedgerError.accountArchived) { try sheet.apply(.setDefaultAccount(envelope)) }
+    }
+
     @Test func failedCommandLeavesNoTrace() throws {
         let store = try newStore()
         let before = try store.changeSequence()
@@ -1846,8 +1900,12 @@ final class FirstFailure: @unchecked Sendable {
         let receiptID = UUID()
         let tin = Account(id: UUID(), name: "Tin", currency: "USD", icon: "bag", color: "red", position: 0)
         let books = LedgerCore.Category(id: UUID(), kind: .expense, name: "Books", icon: "book", color: "blue", position: 0)
+        // A row and the entry made from it have the IDs of the file and the row's ordinal.
+        func recordID(_ tag: String, _ ordinal: Int) -> UUID {
+            ImportIdentity.recordID(tag: tag, fileDigest: "00", key: ["\(ordinal)"])
+        }
         let expense = Entry(
-            id: UUID(), day: day("2024-03-01"), sequence: 0, kind: .expense,
+            id: recordID("transaction", 1), day: day("2024-03-01"), sequence: 0, kind: .expense,
             postings: [Posting(accountID: tin.id, amount: amount("-4"))], categoryID: books.id,
             categoryAmount: Money(amount: amount("4"), currency: "USD"),
             reportingAmount: amount("-4"), receiptID: receiptID, sourceOrdinal: 1
@@ -1858,7 +1916,7 @@ final class FirstFailure: @unchecked Sendable {
         func row(_ ordinal: Int, _ date: String, entry: UUID? = nil) -> ReceiptRow {
             let source = [date, "Expense", "Tin", "Books", entry == nil ? "abc" : "4", "USD", "4", "USD", "", ""]
             return ReceiptRow(
-                id: UUID(), ordinal: ordinal, day: LedgerDay(legacyCSV: date),
+                id: recordID("receipt-row", ordinal), ordinal: ordinal, day: LedgerDay(legacyCSV: date),
                 fingerprint: try? LegacyRecord.decode(source).get().fingerprint,
                 outcome: entry == nil ? .skippedWithError : .applied, entryID: entry,
                 source: source, error: entry == nil ? "Unreadable amount" : nil

@@ -206,6 +206,9 @@ struct AccountActionSheet: View {
     @State private var entry: EntryRequest?
     @State private var editor: AccountEditor?
     @State private var showsBalance = false
+    /// Why the star was refused. The alert is this sheet's own: the one the tabs share is
+    /// under the sheet.
+    @State private var starProblem: String?
 
     var body: some View {
         if let account = model.snapshot.account(accountID) {
@@ -217,8 +220,17 @@ struct AccountActionSheet: View {
                         Text(account.name).font(.title2.weight(.medium)).lineLimit(1)
                         Spacer()
                         Button {
+                            // The star is for the account as this card shows it: its name,
+                            // and the currency of the balance below. The command names that
+                            // revision. The ledger refuses it once another writer has saved
+                            // the account again, and the card then shows it as it is.
+                            let revision = account.revision
                             model.start {
-                                await model.perform(.setDefaultAccount(accountID))
+                                do {
+                                    try await model.run(.setDefaultAccount(accountID, revision: revision))
+                                } catch {
+                                    starProblem = AppModel.describe(error)
+                                }
                             }
                         } label: {
                             Image(systemName: account.isDefault ? "star.fill" : "star")
@@ -283,6 +295,14 @@ struct AccountActionSheet: View {
             .sheet(isPresented: $showsBalance) {
                 BalanceSheet(accountID: accountID)
                     .presentationDetents([.medium])
+            }
+            .alert(
+                "That did not work",
+                isPresented: Binding(get: { starProblem != nil }, set: { if !$0 { starProblem = nil } })
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(starProblem ?? "")
             }
         } else {
             Color.clear.onAppear { dismiss() }

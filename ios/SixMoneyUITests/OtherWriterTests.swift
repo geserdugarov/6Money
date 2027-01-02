@@ -774,6 +774,93 @@ final class OtherWriterTests: XCTestCase {
         XCTAssertEqual(other.snapshot.category(food)?.name, "Groceries", "The rename stands")
     }
 
+    /// The account's sheet shows Tin, a euro account without the star, and another
+    /// connection renames it and moves it to dollars. The star, tapped on the sheet as it
+    /// was, made the changed account the default one, and every new entry then started on
+    /// it. Make default account in the editor did the same under fields that still showed
+    /// the earlier name.
+    @MainActor
+    func testStarNamesTheAccountItsScreenShows() throws {
+        let (scratch, other) = try emptyScratch()
+        let (wallet, _) = try walletAndFood(in: other)
+        let tin = try XCTUnwrap(try other.apply(.createAccount(
+            AccountDraft(name: "Tin", currency: "EUR", icon: "banknote", color: "sky")
+        )))
+        XCTAssertEqual(other.snapshot.defaultAccount?.id, wallet)
+
+        let app = launch(["-scratch", scratch, "-tab", "accounts"])
+        /// The one button of that label that can be tapped: a sheet under another one stays
+        /// in the hierarchy.
+        func hittable(_ label: String) -> XCUIElement? {
+            app.buttons.matching(NSPredicate(format: "label == %@", label)).allElementsBoundByIndex
+                .first { $0.isHittable }
+        }
+        button(app, "BEGINSWITH", "Tin, ").tap()
+        let star = app.buttons["Make default account"]
+        assertExists(star, "The sheet shows Tin without the star")
+        assertExists(app.staticTexts["0\(gap)€"], "The sheet shows its balance in euros")
+        try other.apply(.updateAccount(
+            tin, AccountDraft(name: "Travel", currency: "USD", icon: "banknote", color: "sky")
+        ))
+        star.tap()
+        let alert = app.alerts["That did not work"]
+        assertExists(alert, "The sheet says that the star was not moved")
+        XCTAssertTrue(
+            text(alert, startingWith: "This account was changed somewhere else").exists, "The alert says why"
+        )
+        keepScreenshot(of: app, named: "account-star-changed-elsewhere")
+        alert.buttons["OK"].tap()
+        assertExists(app.staticTexts["Travel"], "The sheet shows the account as it is now")
+        XCTAssertFalse(app.staticTexts["0\(gap)€"].exists, "Its balance no longer reads in euros")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.defaultAccount?.id, wallet, "The star stays where it was")
+        // The star again, for the account as the sheet shows it now.
+        star.tap()
+        assertExists(app.buttons["Default account"], "The sheet shows the star")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.defaultAccount?.id, tin)
+        // A tap above the sheet closes it.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+
+        // The editor, opened on Wallet before it is renamed elsewhere.
+        button(app, "BEGINSWITH", "Wallet, ").tap()
+        app.buttons["account-action-Edit"].tap()
+        let name = app.textFields["Name"]
+        assertExists(name, "The account form opens")
+        XCTAssertEqual(name.value as? String, "Wallet")
+        let archive = app.buttons["Archive account"]
+        scroll(app, to: archive)
+        try XCTUnwrap(hittable("Make default account"), "The editor offers the star").tap()
+        // Wallet has the star now, by the editor's own command, and the editor closed.
+        XCTAssertTrue(archive.waitForNonExistence(timeout: 5), "The editor closes")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.defaultAccount?.id, wallet)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+
+        // Travel's editor shows it without the star, and another connection renames it.
+        button(app, "BEGINSWITH", "Travel, ").tap()
+        app.buttons["account-action-Edit"].tap()
+        assertExists(name, "The account form opens")
+        XCTAssertEqual(name.value as? String, "Travel")
+        scroll(app, to: archive)
+        try other.apply(.updateAccount(
+            tin, AccountDraft(name: "Abroad", currency: "USD", icon: "banknote", color: "sky")
+        ))
+        try XCTUnwrap(hittable("Make default account"), "The editor offers the star").tap()
+        assertExists(
+            text(app, startingWith: "This account was changed somewhere else"), "The editor says why the star was not moved"
+        )
+        keepScreenshot(of: app, named: "account-editor-star-changed-elsewhere")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.defaultAccount?.id, wallet, "The star stays where it was")
+        // The fields start again from the account as it is, and the star is then for that.
+        try XCTUnwrap(hittable("Make default account"), "The editor still offers the star").tap()
+        XCTAssertTrue(archive.waitForNonExistence(timeout: 5), "The editor closes")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.defaultAccount?.id, tin)
+        XCTAssertEqual(other.snapshot.account(tin)?.name, "Abroad", "The rename stands")
+    }
+
     /// The category editor opens on Food. A subcategory is added from it while another
     /// connection renames Food to Groceries, and saving the subcategory reads the file
     /// again. The editor still showed Food, and Archive archived Groceries with no refusal:
@@ -972,6 +1059,80 @@ final class OtherWriterTests: XCTestCase {
         assertExists(button(app, "BEGINSWITH", "Transfer from Wallet to Tin, 9"), "The transfer is listed")
         try other.refresh()
         XCTAssertEqual(other.snapshot.entries.map { $0.postings.map(\.amount) }, [[try amount("-9"), try amount("9")]])
+    }
+
+    /// An imported transfer sends 10 USD from the wallet and 9 USD arrive in the tin. With a
+    /// euro account chosen to receive, then the tin as the source and the wallet to receive,
+    /// the tin sent the wallet's 10 and the wallet was asked what arrives. With the tin
+    /// chosen to receive again before the two change places, the tin is asked and the wallet
+    /// receives its 10.
+    @MainActor
+    func testTransferAmountsStayWithTheirAccountsByWayOfAnotherCurrency() throws {
+        let (scratch, other) = try emptyScratch()
+        let lines = [
+            "DATE,TYPE,FROM ACCOUNT,TO ACCOUNT / TO CATEGORY,AMOUNT,CURRENCY,AMOUNT 2,CURRENCY 2,TAGS,NOTES",
+            "02.03.2024,Transfer,Stage wallet,Reserve tin,10,USD,9,USD,,",
+            ",",
+            "NAME,BALANCE,CURRENCY",
+            "Stage wallet,40,USD",
+            "Reserve tin,9,USD",
+            "Tour purse,0,EUR",
+        ]
+        try other.apply(.importBatch(try ImportPlanner.plan(
+            try LegacyExport(data: Data((lines.joined(separator: "\n") + "\n").utf8)),
+            options: ImportOptions(
+                reportingCurrency: "USD", cutoffDay: try XCTUnwrap(LedgerDay(iso: "2024-03-02")),
+                rates: ["EUR": try amount("1.25")]
+            )
+        )))
+        let wallet = try XCTUnwrap(other.snapshot.accounts.first { $0.name == "Stage wallet" }).id
+        let tin = try XCTUnwrap(other.snapshot.accounts.first { $0.name == "Reserve tin" }).id
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        app.buttons["Period"].tap()
+        app.buttons["All time"].tap()
+        button(app, "BEGINSWITH", "Transfer from Stage wallet to Reserve tin").tap()
+        let sent = app.buttons["Sent amount"]
+        let received = app.buttons["Received amount"]
+        assertExists(received, "The editor shows both amounts of the imported transfer")
+        XCTAssertEqual([sent.value as? String, received.value as? String], ["10", "9"])
+
+        // The euro account cannot receive the 9 dollars, and is asked what arrives.
+        app.buttons["Receiving account, Reserve tin"].tap()
+        button(app, "BEGINSWITH", "Tour purse").tap()
+        assertExists(app.buttons["Receiving account, Tour purse"], "The transfer goes to the euro account")
+        XCTAssertEqual([sent.value as? String, received.value as? String], ["10", "0"])
+        // The 10 stays in its field beside the tin, and is still the wallet's.
+        app.buttons["Account, Stage wallet"].tap()
+        app.buttons["Reserve tin"].tap()
+        assertExists(app.buttons["Account, Reserve tin"], "The tin sends")
+        XCTAssertEqual([sent.value as? String, received.value as? String], ["10", "0"])
+        // Back between its own two accounts, the other way round: the wallet receives its
+        // 10, and the tin, whose 9 the euro account emptied, is asked what it sends.
+        app.buttons["Receiving account, Tour purse"].tap()
+        button(app, "BEGINSWITH", "Stage wallet").tap()
+        assertExists(app.buttons["Receiving account, Stage wallet"], "The wallet receives")
+        XCTAssertEqual(
+            [sent.value as? String, received.value as? String], ["0", "10"], "Each amount is with its own account"
+        )
+        keepScreenshot(of: app, named: "transfer-amounts-by-way-of-another-currency")
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["Enter an amount greater than zero."], "The tin is asked what it sends")
+        try other.refresh()
+        XCTAssertEqual(
+            other.snapshot.entries.map { $0.postings.map(\.amount) }, [[try amount("-10"), try amount("9")]],
+            "Nothing was saved"
+        )
+
+        // The tin's amount entered again, the transfer is saved the other way round.
+        sent.tap()
+        type("9", on: app)
+        app.buttons["Save"].tap()
+        assertExists(button(app, "BEGINSWITH", "Transfer from Reserve tin to Stage wallet"), "The transfer is listed")
+        try other.refresh()
+        let saved = try XCTUnwrap(other.snapshot.entries.first)
+        XCTAssertEqual(saved.postings.map(\.accountID), [tin, wallet])
+        XCTAssertEqual(saved.postings.map(\.amount), [try amount("-9"), try amount("10")])
     }
 
     /// `1` and `250` on two lines were pasted into the rate field. The field has one line,

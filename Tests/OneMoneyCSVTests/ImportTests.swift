@@ -840,9 +840,6 @@ func exportData(rows: [String], closings: [String]) -> Data {
         refused(mismatch) { ($0.rows[0].entryID, $0.rows[3].entryID) = ($0.rows[3].entryID, $0.rows[0].entryID) }
         refused(mismatch) { $0.rows[0].entryID = $0.rows[1].entryID }
         refused(mismatch) { $0.entries[income].day = day("2024-02-29") }
-        // Two rows with each other's number: the file still has both, and neither is the
-        // one its entry was made from.
-        refused(mismatch) { ($0.rows[0].ordinal, $0.rows[3].ordinal) = (3, 0) }
         refused(mismatch) { $0.entries[income].sourceOrdinal = 0 }
         refused(mismatch) { $0.entries[income].receiptID = UUID() }
         refused(mismatch) { $0.entries[income].receiptID = nil }
@@ -931,6 +928,201 @@ func exportData(rows: [String], closings: [String]) -> Data {
         try store.apply(.importBatch(reordered))
         #expect(try store.receiptRows(changedAfter: 0).map(\.ordinal) == [0, 1, 2])
         #expect(try store.receiptRows(changedAfter: 0).map(\.outcome) == [.skippedWithError, .applied, .skippedWithError])
+    }
+
+    /// The IDs of a receipt row and of the entry made from it are worked out from the file's
+    /// digest and the row's ordinal. The first and the fourth row of the fictional ledger
+    /// took each other's ordinal, and their entries with them, under the IDs they had. Each
+    /// ordinal was still used once and every row still agreed with its entry, so the batch
+    /// was committed, and deleting the income of the file's fourth record marked the
+    /// receipt's first row.
+    @Test func rowsAndTheirEntriesCarryTheIDsOfTheirOrdinals() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        func refused(_ reason: String, _ change: (inout ImportBatch) -> Void) {
+            var broken = batch
+            change(&broken)
+            #expect(throws: LedgerError.invalidImport(reason)) { try broken.validate() }
+            #expect(throws: LedgerError.invalidImport(reason)) { try store.apply(.importBatch(broken)) }
+        }
+        func rowID(_ ordinal: Int) -> UUID {
+            ImportIdentity.recordID(tag: "receipt-row", fileDigest: batch.fileDigest, key: ["\(ordinal)"])
+        }
+        func entryID(_ ordinal: Int) -> UUID {
+            ImportIdentity.recordID(tag: "transaction", fileDigest: batch.fileDigest, key: ["\(ordinal)"])
+        }
+        // As planned, every row and every entry has the ID of its own ordinal.
+        #expect(batch.rows.map(\.ordinal) == [0, 1, 2, 3])
+        #expect(batch.rows.map(\.id) == (0...3).map(rowID))
+        #expect(batch.rows.map(\.entryID) == (0...3).map(entryID))
+        let income = try #require(batch.entries.firstIndex { $0.kind == .income })
+        let first = try #require(batch.entries.firstIndex { $0.sourceOrdinal == 0 })
+        #expect(batch.entries[income].sourceOrdinal == 3)
+
+        let rowNumber = "A file row does not carry the ID of its number in the file."
+        let entryNumber = "An entry made from a file row does not carry the ID of that row's number in the file."
+        /// The first and the fourth row take each other's ordinal.
+        func exchangeOrdinals(_ batch: inout ImportBatch) {
+            (batch.rows[0].ordinal, batch.rows[3].ordinal) = (3, 0)
+        }
+        // With the entries left as they were, neither row has the ID of its number.
+        refused(rowNumber, exchangeOrdinals)
+        // With the entries taken along, every row agrees with its entry again.
+        refused(rowNumber) {
+            exchangeOrdinals(&$0)
+            ($0.entries[first].sourceOrdinal, $0.entries[income].sourceOrdinal) = (3, 0)
+        }
+        // With the rows' IDs exchanged as well, the entries still have the IDs of the
+        // records they were made from.
+        refused(entryNumber) {
+            exchangeOrdinals(&$0)
+            ($0.entries[first].sourceOrdinal, $0.entries[income].sourceOrdinal) = (3, 0)
+            ($0.rows[0].id, $0.rows[3].id) = ($0.rows[3].id, $0.rows[0].id)
+        }
+        // An ID of another file, of no file, and of another row of this one.
+        refused(rowNumber) {
+            $0.rows[1].id = ImportIdentity.recordID(tag: "receipt-row", fileDigest: "00", key: ["1"])
+        }
+        refused(rowNumber) { $0.rows[1].id = UUID() }
+        refused(rowNumber) { ($0.rows[1].id, $0.rows[2].id) = ($0.rows[2].id, $0.rows[1].id) }
+        // An entry under an ID of its own making, with its row naming it.
+        refused(entryNumber) {
+            let id = UUID()
+            $0.entries[income].id = id
+            $0.rows[3].entryID = id
+        }
+        // A batch moved to another digest whole: its IDs are still those of the first file.
+        refused(rowNumber) { $0.fileDigest = String(repeating: "0", count: 64) }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+        #expect(try store.receiptRows(changedAfter: 0).isEmpty)
+
+        // A row that was set aside has the ID of its number too.
+        let mixed = try ImportPlanner.plan(
+            try LegacyExport(data: exportData(
+                rows: [
+                    "02.03.2024,Expense,Stage wallet,Props,abc,USD,1,USD,,",
+                    "02.03.2024,Expense,Stage wallet,Props,3,USD,3,USD,,",
+                ],
+                closings: ["Stage wallet,7,USD"]
+            )),
+            options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-02"))
+        )
+        #expect(mixed.rows.map(\.outcome) == [.skippedWithError, .applied])
+        var skipped = mixed
+        skipped.rows[0].id = UUID()
+        #expect(throws: LedgerError.invalidImport(rowNumber)) { try store.apply(.importBatch(skipped)) }
+        try mixed.validate()
+
+        // As planned, the deletion marks the row of the record the income was read from.
+        try store.apply(.importBatch(batch))
+        try store.apply(.deleteEntry(batch.entries[income].id))
+        let rows = try store.receiptRows(changedAfter: 0)
+        #expect(rows.map(\.ordinal) == [0, 1, 2, 3])
+        #expect(rows.map(\.outcome) == [.applied, .applied, .applied, .deleted])
+    }
+
+    /// A closing row is a record of the file's balance table. The store checked that each
+    /// account reaches its balance, and not that the row is one the file reader takes: a
+    /// batch with a closing row numbered -1 was committed, and so was one without a name,
+    /// and one with a balance of more digits than any amount may have, once its opening was
+    /// moved along with it.
+    @Test func closingRowsAreOnesTheFileReaderTakes() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        func refused(_ reason: String, _ change: (inout ImportBatch) -> Void) {
+            var broken = batch
+            change(&broken)
+            #expect(throws: LedgerError.invalidImport(reason)) { try broken.validate() }
+            #expect(throws: LedgerError.invalidImport(reason)) { try store.apply(.importBatch(broken)) }
+        }
+        #expect(batch.closings.map(\.ordinal) == [0, 1])
+        #expect(batch.closings.map(\.name) == ["Pocket EUR", "Envelope USD"])
+
+        let numbering = "The closing balances are not numbered from zero, each with a number of its own."
+        for ordinal in [-1, 2, Int.max, Int.min] {
+            refused(numbering) { $0.closings[0].ordinal = ordinal }
+        }
+        refused(numbering) { $0.closings[1].ordinal = 0 }
+        refused(numbering) { $0.closings[0].ordinal = 1 }
+        refused("A closing balance names no account.") { $0.closings[0].name = "" }
+
+        // A balance of sixteen digits before the point, and one of twenty after it. Each is
+        // matched by its opening, and by the opening value where the total moves with it.
+        let envelope = try #require(batch.closings.firstIndex { $0.currency == "USD" })
+        let opening = try #require(batch.openings.firstIndex { $0.accountID == batch.closings[envelope].accountID })
+        let balance = batch.closings[envelope].balance
+        for longer in [amount("1000000000000000"), amount("0.00000000000000000001")] {
+            #expect(!(balance + longer).isWithinInputBounds)
+            var reconciled = batch
+            reconciled.closings[envelope].balance += longer
+            reconciled.openings[opening].amount += longer
+            reconciled.reportingOpening?.amount += longer
+            reconciled.reportingOpening?.cutoffValue += longer
+            #expect(throws: LedgerError.invalidImport("A closing balance has too many digits.")) {
+                try reconciled.validate()
+            }
+            #expect(throws: LedgerError.invalidImport("A closing balance has too many digits.")) {
+                try store.apply(.importBatch(reconciled))
+            }
+            // Within the limits, the same change of balance and openings is a sound batch.
+            var smaller = batch
+            smaller.closings[envelope].balance += amount("1")
+            smaller.openings[opening].amount += amount("1")
+            smaller.reportingOpening?.amount += amount("1")
+            smaller.reportingOpening?.cutoffValue += amount("1")
+            try smaller.validate()
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+
+        // The rows are told apart by their number, not by where they stand in the batch,
+        // and a balance below zero is one the file reader takes.
+        var reordered = batch
+        reordered.closings.reverse()
+        try reordered.validate()
+        var overdrawn = batch
+        overdrawn.closings[envelope].balance -= amount("25")
+        overdrawn.openings[opening].amount -= amount("25")
+        overdrawn.reportingOpening?.amount -= amount("25")
+        overdrawn.reportingOpening?.cutoffValue -= amount("25")
+        #expect(overdrawn.closings[envelope].balance == amount("-15"))
+        try overdrawn.validate()
+        try store.apply(.importBatch(reordered))
+        #expect(store.snapshot.accounts.map(\.name) == ["Pocket EUR", "Envelope USD"])
+    }
+
+    /// A category made by hand needs a name. A batch brought one without, and the ledger
+    /// kept it: a change of its icon repeats the stored name and is saved as it is.
+    @Test func importedCategoryNeedsAName() throws {
+        let export = try LegacyExport(data: try fixture("legacy-ledger.csv"))
+        let batch = try ImportPlanner.plan(export, options: ImportOptions(
+            reportingCurrency: "USD", cutoffDay: day("2024-03-02"), rates: ["EUR": amount("1.25")]
+        ))
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        #expect(batch.categories.count == 3)
+        for index in batch.categories.indices {
+            var unnamed = batch
+            unnamed.categories[index].name = ""
+            #expect(throws: LedgerError.emptyName) { try unnamed.validate() }
+            #expect(throws: LedgerError.emptyName) { try store.apply(.importBatch(unnamed)) }
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+        #expect(store.snapshot.categories.isEmpty)
+
+        // A name the file has is kept as the file has it, the space around it included.
+        var padded = batch
+        padded.categories[0].name = " "
+        try padded.validate()
+        try store.apply(.importBatch(batch))
+        #expect(store.snapshot.categories.allSatisfy { !$0.name.isEmpty })
     }
 
     /// The CSV grammar takes a zero amount, and the ledger asked for more than zero on every

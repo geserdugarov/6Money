@@ -11,9 +11,21 @@ struct PeriodSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var picking: Picking?
-    @State private var day = Date()
-    @State private var rangeStart = Date()
-    @State private var rangeEnd = Date()
+    /// The days the pickers show, as ledger days. They are set when the sheet appears.
+    ///
+    /// The sheet once kept a moment in time for each picker and took the ledger day from it
+    /// at the button. A moment falls on another day once the time zone changes: 2 March
+    /// picked at noon in Novosibirsk was 1 March in Los Angeles, and the button then showed
+    /// a day nobody had picked.
+    @State private var day = LedgerDay.today()
+    @State private var rangeStart = LedgerDay.today()
+    @State private var rangeEnd = LedgerDay.today()
+
+    /// A picker's date for a day the sheet holds: noon on that day where the device is now,
+    /// read back as the day it falls on there.
+    private func date(of day: Binding<LedgerDay>) -> Binding<Date> {
+        Binding(get: { day.wrappedValue.date }, set: { day.wrappedValue = LedgerDay(date: $0) })
+    }
 
     var body: some View {
         let options = PeriodOption.all(current: model.period, today: model.today, settings: model.settings)
@@ -22,20 +34,18 @@ struct PeriodSheet: View {
                 VStack(spacing: 12) {
                     switch picking {
                     case .day:
-                        DatePicker("Day", selection: $day, displayedComponents: .date)
+                        DatePicker("Day", selection: date(of: $day), displayedComponents: .date)
                             .datePickerStyle(.graphical)
                         Button("Show this day") {
-                            select(.day(LedgerDay(date: day)))
+                            select(.day(day))
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Theme.action)
                     case .range:
-                        DatePicker("From", selection: $rangeStart, displayedComponents: .date)
-                        DatePicker("To", selection: $rangeEnd, displayedComponents: .date)
+                        DatePicker("From", selection: date(of: $rangeStart), displayedComponents: .date)
+                        DatePicker("To", selection: date(of: $rangeEnd), displayedComponents: .date)
                         Button("Show this range") {
-                            let first = LedgerDay(date: rangeStart)
-                            let last = LedgerDay(date: rangeEnd)
-                            select(.range(start: min(first, last), end: max(first, last)))
+                            select(.range(start: min(rangeStart, rangeEnd), end: max(rangeStart, rangeEnd)))
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Theme.action)
@@ -115,16 +125,16 @@ struct PeriodSheet: View {
     }
 
     private func prepare() {
-        day = model.today.date
+        day = model.today
         if let bounds = model.period.bounds(model.settings) {
-            rangeStart = bounds.lowerBound.date
-            rangeEnd = bounds.upperBound.date
+            rangeStart = bounds.lowerBound
+            rangeEnd = bounds.upperBound
             if case .day(let current) = model.period {
-                day = current.date
+                day = current
             }
         } else {
-            rangeStart = model.today.adding(days: -29).date
-            rangeEnd = model.today.date
+            rangeStart = model.today.adding(days: -29)
+            rangeEnd = model.today
         }
     }
 }

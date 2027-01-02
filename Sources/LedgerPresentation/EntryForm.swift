@@ -264,11 +264,27 @@ public struct EntryForm: Sendable, Equatable {
     /// changed this one, the digits are not carried over: 5 USD never becomes 5 JPY.
     private var amountCurrency: String?
     private var counterAmountCurrency: String?
-    /// The account `counterAmount` was stored for or last shown beside. While a transfer
-    /// shows one amount, a choice of account can turn it around with the other amount out
-    /// of sight, and that amount is then what its own account sends. An imported transfer
-    /// of 10 from A that arrives as 9 on B, sent from C, then from B, then to A, came back
-    /// as 10 sent and 9 received, where reversing it in one step sends 9 and receives 10.
+    /// The account each amount belongs to: the one it was stored for, the one its field
+    /// stood beside when a key last changed it or a change of currency emptied it, or the
+    /// one it was last shown beside between the two accounts of a stored transfer that
+    /// keeps two amounts.
+    ///
+    /// A choice of account can leave an amount beside another account than its own. The
+    /// amount sent stays in its field when the source changes within one currency, and so
+    /// does the amount received when the receiving account does. While a transfer shows
+    /// one amount, the other one is out of sight altogether. When the stored transfer is
+    /// back between its own two accounts, each of them gets its amount back. An imported
+    /// transfer of 10 from A that arrives as 9 on B, sent from C, then from B, then to A,
+    /// came back as 10 sent and 9 received, where reversing it in one step sends 9 and
+    /// receives 10.
+    ///
+    /// Each amount has an owner of its own. There was one for the received amount only,
+    /// and the amount sent was taken to belong to the other account of the two. That did
+    /// not hold by way of a euro account, which emptied the 9 and took the place of its
+    /// owner: with B as the source and then A to receive, B sent A's 10 and A was asked.
+    /// With B chosen to receive again before the two are reversed, B is asked and A
+    /// receives its 10, and now it does by either way.
+    private var amountAccountID: UUID?
     private var counterAmountAccountID: UUID?
     /// True while a transfer shows one amount for both sides and a key has been typed into
     /// it there. That key entered what both accounts move, so it dropped the received
@@ -312,6 +328,7 @@ public struct EntryForm: Sendable, Equatable {
         keepAccountsDistinct(in: snapshot)
         amountCurrency = currency(in: snapshot)
         counterAmountCurrency = counterCurrency(in: snapshot)
+        amountAccountID = self.accountID
         counterAmountAccountID = self.counterAccountID
     }
 
@@ -332,6 +349,7 @@ public struct EntryForm: Sendable, Equatable {
         adjustmentAmount = entry.kind == .adjustment ? entry.postings[0].amount : nil
         amountCurrency = currency(in: snapshot)
         counterAmountCurrency = counterCurrency(in: snapshot)
+        amountAccountID = accountID
         counterAmountAccountID = counterAccountID
     }
 
@@ -415,26 +433,34 @@ public struct EntryForm: Sendable, Equatable {
         return !needsCounterAmount(in: snapshot)
     }
 
-    /// The one amount a transfer shows for both sides, with its currency, or nil while the
-    /// form shows two amounts or is no transfer between two accounts.
-    private func sharedAmount(in snapshot: LedgerSnapshot) -> (amount: Keypad, currency: String)? {
+    /// The one amount a transfer shows for both sides, with its currency and the account it
+    /// belongs to, or nil while the form shows two amounts or is no transfer between two
+    /// accounts.
+    private typealias SharedAmount = (amount: Keypad, currency: String, accountID: UUID?)
+
+    private func sharedAmount(in snapshot: LedgerSnapshot) -> SharedAmount? {
         guard showsOneAmount(in: snapshot), let currency = amountCurrency, currency == counterCurrency(in: snapshot) else {
             return nil
         }
-        return (amount, currency)
+        return (amount, currency, amountAccountID)
     }
 
     /// Puts the two amounts of a transfer within one currency on their own accounts, after a
     /// choice of account that left both fields showing.
     ///
-    /// `counterAmount` is the received amount only while its own account receives. A
-    /// choice of account can leave that account as the source: the transfer was turned
-    /// around while it showed one amount, or the account that sent was picked to receive
-    /// and the other one took its place. The two amounts then change places, as they do
-    /// when the accounts are swapped in one step. Each account keeps the amount it had,
-    /// a typed one as well. An amount held for an account that is no longer in the
-    /// transfer is not moved. Between two currencies both fields show all along, and the
-    /// amounts are swapped or emptied where the accounts change.
+    /// Two fields within one currency are those of a stored transfer between its own two
+    /// accounts. A choice of account can bring it back there with an amount on the wrong
+    /// side: the transfer was turned around while it showed one amount, the account that
+    /// sent was picked to receive and the other one took its place, or an amount stayed in
+    /// its field while the account beside it changed. The amount received belongs to the
+    /// source then, or the amount sent to the receiving account, and the two change places,
+    /// as they do when the accounts are swapped in one step. Each account keeps the amount
+    /// it had, a typed one as well. An amount that belongs to neither account stays on its
+    /// side. Both are then the amounts of the accounts they are shown beside.
+    ///
+    /// Between two currencies both fields show all along. An amount follows its side there
+    /// for as long as the currency stays, is emptied where it changes, and belongs to the
+    /// same account as before: it is only on its way.
     ///
     /// An account keeps a field that was emptied as well. With 10 sent from A, and the 9
     /// that B receives erased, B as the source by way of a third account read 10 sent and
@@ -444,12 +470,13 @@ public struct EntryForm: Sendable, Equatable {
     /// key entered what both accounts move, so the amount stays where it is and
     /// `receive` hands it to the second field.
     private mutating func keepAmountsWithTheirAccounts(in snapshot: LedgerSnapshot) {
-        guard needsCounterAmount(in: snapshot) else { return }
-        if let held = counterAmountAccountID, held == accountID, !oneAmountIsTyped,
-           let currency = currency(in: snapshot), currency == counterCurrency(in: snapshot),
-           amountCurrency == currency, counterAmountCurrency == currency {
+        guard needsCounterAmount(in: snapshot),
+              let currency = currency(in: snapshot), currency == counterCurrency(in: snapshot),
+              amountCurrency == currency, counterAmountCurrency == currency else { return }
+        if !oneAmountIsTyped, counterAmountAccountID == accountID || amountAccountID == counterAccountID {
             (amount, counterAmount) = (counterAmount, amount)
         }
+        amountAccountID = accountID
         counterAmountAccountID = counterAccountID
     }
 
@@ -471,9 +498,7 @@ public struct EntryForm: Sendable, Equatable {
     /// moves to another currency, and the held amount is then still the last one anybody
     /// entered for the receiving side: 750 JPY that arrive as 5 USD, sent from a dollar
     /// account and then from the yen account again, still arrive as 5 USD.
-    private mutating func receive(
-        _ shared: (amount: Keypad, currency: String)?, replacing: Bool, in snapshot: LedgerSnapshot
-    ) {
+    private mutating func receive(_ shared: SharedAmount?, replacing: Bool, in snapshot: LedgerSnapshot) {
         defer { settleOneAmount(in: snapshot) }
         guard let shared, needsCounterAmount(in: snapshot), shared.currency == counterCurrency(in: snapshot) else {
             return
@@ -485,6 +510,9 @@ public struct EntryForm: Sendable, Equatable {
         }
         counterAmount = shared.amount
         counterAmountCurrency = shared.currency
+        // Moved over from the sending side, the amount is still the one its account had.
+        // Typed for both accounts, it is the receiving account's as well.
+        counterAmountAccountID = replacing ? shared.accountID : counterAccountID
     }
 
     /// Ends what `oneAmountIsTyped` says once the form no longer shows that one amount.
@@ -501,8 +529,10 @@ public struct EntryForm: Sendable, Equatable {
         let currency = self.currency(in: snapshot)
         let emptied = currency != amountCurrency
         if emptied {
+            // An empty field for the new source, which is asked what it sends.
             amount = Keypad()
             amountCurrency = currency
+            amountAccountID = id
             activeField = .amount
         }
         keepAmountsWithTheirAccounts(in: snapshot)
@@ -525,8 +555,10 @@ public struct EntryForm: Sendable, Equatable {
         keepAccountsDistinct(in: snapshot)
         let currency = counterCurrency(in: snapshot)
         if currency != counterAmountCurrency {
+            // An empty field for the new receiving account, which is asked what arrives.
             counterAmount = Keypad()
             counterAmountCurrency = currency
+            counterAmountAccountID = id
         }
         activeField = .amount
         keepAmountsWithTheirAccounts(in: snapshot)
@@ -606,12 +638,14 @@ public struct EntryForm: Sendable, Equatable {
             dropped = !amount.isEmpty
             amount = Keypad()
             amountCurrency = currency
+            amountAccountID = accountID
         }
         let counterCurrency = self.counterCurrency(in: snapshot)
         if counterCurrency != counterAmountCurrency {
             dropped = dropped || (kind == .transfer && !counterAmount.isEmpty)
             counterAmount = Keypad()
             counterAmountCurrency = counterCurrency
+            counterAmountAccountID = counterAccountID
         }
         if kind != .transfer, snapshot.reportingCurrency != reportingCurrency {
             dropped = dropped || !amount.isEmpty
@@ -634,6 +668,8 @@ public struct EntryForm: Sendable, Equatable {
         counterAmount = Keypad()
         amountCurrency = currency(in: snapshot)
         counterAmountCurrency = counterCurrency(in: snapshot)
+        amountAccountID = accountID
+        counterAmountAccountID = counterAccountID
         reportingCurrency = snapshot.reportingCurrency
         oneAmountIsTyped = false
         activeField = .amount
@@ -643,18 +679,27 @@ public struct EntryForm: Sendable, Equatable {
         guard isAmountEditable else { return }
         // A key types into the currency on screen, never onto digits from another one.
         dropStaleAmounts(in: snapshot)
+        // A key that changes an amount enters it for the account its field stands beside,
+        // whichever account it was on its way from: 10 that A sent, shown beside B and made
+        // 20 there, is what B sends. A key the keypad does not take enters nothing.
         if activeField == .counterAmount, needsCounterAmount(in: snapshot) {
+            let before = counterAmount
             counterAmount.press(key)
+            if counterAmount != before {
+                counterAmountAccountID = counterAccountID
+            }
         } else {
             activeField = .amount
             let before = amount
             amount.press(key)
+            guard amount != before else { return }
+            amountAccountID = accountID
             // One amount moves on both sides, and this key changed it. The received amount
             // that is held out of sight is from before the key, and goes. A key the keypad
             // does not take changes nothing and drops nothing: the equals key with no
             // operation to work out, under an imported transfer that was shown for a moment
             // with another receiving account, made its 10 sent and 9 received into 10 and 10.
-            if amount != before, showsOneAmount(in: snapshot) {
+            if showsOneAmount(in: snapshot) {
                 counterAmount = Keypad()
                 oneAmountIsTyped = true
             }
@@ -670,7 +715,7 @@ public struct EntryForm: Sendable, Equatable {
         if hasTwoAmounts {
             (amount, counterAmount) = (counterAmount, amount)
             (amountCurrency, counterAmountCurrency) = (counterAmountCurrency, amountCurrency)
-            counterAmountAccountID = counterAccountID
+            (amountAccountID, counterAmountAccountID) = (counterAmountAccountID, amountAccountID)
         }
     }
 

@@ -1211,6 +1211,170 @@ private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
         #expect(onward.counterAmount.value?.text == "10")
     }
 
+    /// An imported transfer sends 10 USD from the first dollar account and 9 USD arrive in
+    /// the second. A euro account chosen to receive empties the 9. With the second account
+    /// then chosen as the source and the first to receive, the second sent 10 and the first
+    /// was asked what it receives: the form knew whose the received amount was and took the
+    /// other one to be the other account's, and the euro account had taken the place of the
+    /// one that was asked. With the second account chosen to receive again before the two
+    /// are reversed, it is asked what it sends and the first receives its 10.
+    @Test func amountStaysWithItsAccountByWayOfAnotherCurrency() throws {
+        let dollars = Account(id: UUID(), name: "Dollars", currency: "USD", icon: "bag", color: "green", position: 0)
+        let spare = Account(id: UUID(), name: "Spare dollars", currency: "USD", icon: "bag", color: "blue", position: 1)
+        let third = Account(id: UUID(), name: "Third dollars", currency: "USD", icon: "bag", color: "teal", position: 2)
+        let euros = Account(id: UUID(), name: "Euros", currency: "EUR", icon: "bag", color: "red", position: 3)
+        let stored = Entry(
+            id: UUID(), day: sample.today, sequence: 0, kind: .transfer,
+            postings: [Posting(accountID: dollars.id, amount: amount("-10")), Posting(accountID: spare.id, amount: amount("9"))],
+            reportingAmount: .zero
+        )
+        let snapshot = LedgerSnapshot(
+            ledgerID: UUID(), reportingCurrency: "USD", accounts: [dollars, spare, third, euros], entries: [stored]
+        )
+        func amounts(_ form: EntryForm) -> [String?] {
+            [form.amount.value?.text, form.counterAmount.value?.text]
+        }
+        func opened() -> EntryForm {
+            EntryForm(editing: stored, in: snapshot)
+        }
+        /// The form runs from one account to another and shows a field for each.
+        func expectRuns(_ form: EntryForm, from source: Account, to destination: Account, _ route: Comment) {
+            #expect(form.accountID == source.id, route)
+            #expect(form.counterAccountID == destination.id, route)
+            #expect(form.needsCounterAmount(in: snapshot), route)
+        }
+
+        // The euro account to receive and back, then the two reversed.
+        var returned = opened()
+        returned.choose(counterAccount: euros.id, in: snapshot)
+        #expect(amounts(returned) == ["10", nil])
+        returned.choose(counterAccount: spare.id, in: snapshot)
+        #expect(amounts(returned) == ["10", nil])
+        returned.choose(account: spare.id, in: snapshot)
+        expectRuns(returned, from: spare, to: dollars, "back to the second account, then reversed")
+        #expect(amounts(returned) == [nil, "10"])
+
+        // The euro account to receive, the second account as the source, the first to
+        // receive. On the way the second account is shown sending the 10.
+        var detour = opened()
+        detour.choose(counterAccount: euros.id, in: snapshot)
+        detour.choose(account: spare.id, in: snapshot)
+        expectRuns(detour, from: spare, to: euros, "the second account sends to the euro account")
+        #expect(amounts(detour) == ["10", nil])
+        detour.choose(counterAccount: dollars.id, in: snapshot)
+        expectRuns(detour, from: spare, to: dollars, "the second account as the source, then the first to receive")
+        #expect(amounts(detour) == [nil, "10"])
+        #expect(detour == returned, "Both ways end on the same form")
+        #expect(throws: LedgerError.amountNotPositive) { try detour.draft(in: snapshot) }
+        // With the 9 entered for the second account again, it is the stored transfer
+        // turned around.
+        detour.press(.digit(9), in: snapshot)
+        #expect(try snapshot.resolve(try detour.draft(in: snapshot), replacing: stored).postings == [
+            Posting(accountID: spare.id, amount: amount("-9")),
+            Posting(accountID: dollars.id, amount: amount("10")),
+        ])
+        // Turned around once more, the first account sends its 10.
+        detour.swapAccounts(in: snapshot)
+        #expect(amounts(detour) == ["10", "9"])
+        #expect(try snapshot.resolve(try detour.draft(in: snapshot), replacing: stored).postings == stored.postings)
+
+        // The same by way of a third dollar account as the source of the euros.
+        var further = opened()
+        further.choose(counterAccount: euros.id, in: snapshot)
+        further.choose(account: third.id, in: snapshot)
+        #expect(amounts(further) == ["10", nil])
+        further.choose(account: spare.id, in: snapshot)
+        further.choose(counterAccount: dollars.id, in: snapshot)
+        #expect(further == returned)
+
+        // A key the keypad does not take enters nothing for the second account.
+        var ignored = opened()
+        ignored.choose(counterAccount: euros.id, in: snapshot)
+        ignored.choose(account: spare.id, in: snapshot)
+        ignored.press(.equals, in: snapshot)
+        ignored.choose(counterAccount: dollars.id, in: snapshot)
+        #expect(ignored == returned)
+
+        // An amount typed while the second account sends is what that account sends.
+        var typed = opened()
+        typed.choose(counterAccount: euros.id, in: snapshot)
+        typed.choose(account: spare.id, in: snapshot)
+        typed.press(.clear, in: snapshot)
+        typed.press(.digit(2), in: snapshot)
+        typed.press(.digit(0), in: snapshot)
+        typed.choose(counterAccount: dollars.id, in: snapshot)
+        expectRuns(typed, from: spare, to: dollars, "20 typed for the second account")
+        #expect(amounts(typed) == ["20", nil])
+        #expect(throws: LedgerError.counterAmountRequired) { try typed.draft(in: snapshot) }
+        // So is one that a key only changed there.
+        var changed = opened()
+        changed.choose(counterAccount: euros.id, in: snapshot)
+        changed.choose(account: spare.id, in: snapshot)
+        for key in [Keypad.Key.operation(.add), .digit(5), .equals] {
+            changed.press(key, in: snapshot)
+        }
+        changed.choose(counterAccount: dollars.id, in: snapshot)
+        #expect(amounts(changed) == ["15", nil])
+
+        // The other way round: a euro account as the source empties the 10, and the 9 stays
+        // in its field while the first account is chosen to receive. It is still what the
+        // second account moves.
+        var sourced = opened()
+        sourced.choose(account: euros.id, in: snapshot)
+        #expect(amounts(sourced) == [nil, "9"])
+        sourced.choose(counterAccount: dollars.id, in: snapshot)
+        expectRuns(sourced, from: euros, to: dollars, "the euro account sends to the first account")
+        #expect(amounts(sourced) == [nil, "9"])
+        sourced.choose(account: spare.id, in: snapshot)
+        expectRuns(sourced, from: spare, to: dollars, "the euro account as the source, then the first to receive")
+        #expect(amounts(sourced) == ["9", nil])
+        #expect(throws: LedgerError.counterAmountRequired) { try sourced.draft(in: snapshot) }
+        // As when the first account takes the transfer back before the two are reversed.
+        var resumed = opened()
+        resumed.choose(account: euros.id, in: snapshot)
+        resumed.choose(account: dollars.id, in: snapshot)
+        #expect(amounts(resumed) == [nil, "9"])
+        resumed.choose(account: spare.id, in: snapshot)
+        #expect(amounts(resumed) == ["9", nil])
+        #expect(sourced == resumed)
+        // An amount typed for the first account while it receives from the euro account is
+        // what that account receives.
+        var received = opened()
+        received.choose(account: euros.id, in: snapshot)
+        received.choose(counterAccount: dollars.id, in: snapshot)
+        received.activeField = .counterAmount
+        received.press(.clear, in: snapshot)
+        received.press(.digit(7), in: snapshot)
+        received.choose(account: spare.id, in: snapshot)
+        #expect(amounts(received) == [nil, "7"])
+
+        // The 10 on the receiving side of a euro transfer, and then beside the second
+        // account there, goes back to the first account when it sends again.
+        var turned = opened()
+        turned.choose(counterAccount: euros.id, in: snapshot)
+        turned.swapAccounts(in: snapshot)
+        expectRuns(turned, from: euros, to: dollars, "turned around with the euro account")
+        #expect(amounts(turned) == [nil, "10"])
+        turned.choose(counterAccount: spare.id, in: snapshot)
+        #expect(amounts(turned) == [nil, "10"])
+        turned.choose(account: dollars.id, in: snapshot)
+        expectRuns(turned, from: dollars, to: spare, "back between its own accounts")
+        #expect(amounts(turned) == ["10", nil])
+        #expect(throws: LedgerError.counterAmountRequired) { try turned.draft(in: snapshot) }
+
+        // The one amount of a transfer to the third dollar account is still the first
+        // account's 10 once a euro source has moved it to the receiving side.
+        var handed = opened()
+        handed.choose(counterAccount: third.id, in: snapshot)
+        #expect(!handed.needsCounterAmount(in: snapshot))
+        handed.choose(account: euros.id, in: snapshot)
+        #expect(amounts(handed) == [nil, "10"])
+        handed.choose(counterAccount: spare.id, in: snapshot)
+        handed.choose(account: dollars.id, in: snapshot)
+        expectRuns(handed, from: dollars, to: spare, "back between its own accounts")
+        #expect(amounts(handed) == ["10", nil])
+    }
+
     @Test func pickerChoiceKeepsTransferAccountsDistinct() throws {
         let snapshot = sample.snapshot
         // The Transactions tab starts on the starred account. Choosing it as the destination

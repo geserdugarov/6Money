@@ -79,9 +79,9 @@ struct AccountEditView: View {
     /// since.
     @State private var revision: Int?
     @State private var problem: String?
-    /// Why Archive or Restore was refused. It is shown under that button, which can be a
-    /// screen away from the name.
-    @State private var archiveProblem: String?
+    /// Why the star, Archive or Restore was refused. It is shown under those buttons, which
+    /// can be a screen away from the name.
+    @State private var actionProblem: String?
     @State private var loaded = false
 
     var body: some View {
@@ -114,10 +114,11 @@ struct AccountEditView: View {
                     Section {
                         if !existing.isArchived, !existing.isDefault {
                             Button("Make default account") {
+                                // The star is for the account the fields above show, as
+                                // Archive below is.
+                                let revision = revision
                                 model.start {
-                                    if await model.perform(.setDefaultAccount(existing.id)) {
-                                        dismiss()
-                                    }
+                                    await makeDefault(id: existing.id, revision: revision)
                                 }
                             }
                         }
@@ -131,8 +132,8 @@ struct AccountEditView: View {
                             }
                         }
                     } footer: {
-                        if let archiveProblem {
-                            Text(archiveProblem).foregroundStyle(Theme.expense)
+                        if let actionProblem {
+                            Text(actionProblem).foregroundStyle(Theme.expense)
                         } else {
                             Text("An archived account keeps its history. It leaves the account lists and the total.")
                         }
@@ -223,9 +224,31 @@ struct AccountEditView: View {
             if let current = model.snapshot.account(id) {
                 load(current)
             }
-            archiveProblem = LedgerError.accountChanged.errorDescription
+            actionProblem = LedgerError.accountChanged.errorDescription
         } catch {
-            archiveProblem = AppModel.describe(error)
+            actionProblem = AppModel.describe(error)
+        }
+    }
+
+    /// Gives the star to the account the fields were filled in from, and names that
+    /// revision, as Save and Archive do.
+    ///
+    /// The button is drawn from the account in the snapshot, which can be later than the
+    /// fields, as it can for Archive. Sent without a revision, the star went to an account
+    /// that another writer had renamed and moved to another currency, under fields that
+    /// still showed the earlier name and currency, and new entries then started on it.
+    private func makeDefault(id: UUID, revision: Int?) async {
+        do {
+            try await model.run(.setDefaultAccount(id, revision: revision))
+            dismiss()
+        } catch LedgerError.accountChanged {
+            // The fields start again from the account as it is, and the next tap stars that.
+            if let current = model.snapshot.account(id) {
+                load(current)
+            }
+            actionProblem = LedgerError.accountChanged.errorDescription
+        } catch {
+            actionProblem = AppModel.describe(error)
         }
     }
 }

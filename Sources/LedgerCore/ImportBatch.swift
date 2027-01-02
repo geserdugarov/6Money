@@ -47,14 +47,20 @@ extension ImportBatch {
     /// it cannot leave a ledger that fails to load, or one that contradicts its own receipt.
     ///
     /// The batch is a value with public fields. What the planner works out is checked again
-    /// here: the file rows are numbered from zero without a gap, every one carries the day
-    /// of its own date field and keeps to the cutoff day, an applied row and its entry name
-    /// each other, the fields that row keeps read as a record the file decoder takes and
-    /// are the ones its fingerprint was made from, the entry moves what those fields record
-    /// and carries their note and tags, the income or expense made from a row is worth what
-    /// that row records, each account reaches the closing balance the receipt records for
-    /// it, and closing balances come with an opening value that, with the entries, makes
-    /// what they are worth.
+    /// here: the file rows are numbered from zero without a gap, every one carries the ID
+    /// made from the file's digest and its number, and the day of its own date field, and
+    /// keeps to the cutoff day, an applied row and its entry name each other, the entry
+    /// carries the ID made from that row's number, the fields that row keeps read as a
+    /// record the file decoder takes and are the ones its fingerprint was made from, the
+    /// entry moves what those fields record and carries their note and tags, the income or
+    /// expense made from a row is worth what that row records, the closing rows are
+    /// numbered from zero, each with a name and a balance the file reader takes, each
+    /// account reaches the closing balance the receipt records for it, and closing balances
+    /// come with an opening value that, with the entries, makes what they are worth.
+    ///
+    /// The file's bytes are not here to be read again. A batch that describes another file
+    /// under this one's digest, whole and in agreement with itself, cannot be told from the
+    /// planner's.
     ///
     /// The records are new, so each starts at its first revision, and the order they bring
     /// stays within their own number. A later change adds one to a revision, and a new
@@ -99,6 +105,10 @@ extension ImportBatch {
             if category.parentID == nil {
                 topLevelCategories.insert(category.id)
             }
+            // A category made by hand needs a name, and an edit of its icon or color keeps
+            // the stored one as it is. An empty name would stay for good, on a tile and a
+            // report line that say nothing.
+            guard !category.name.isEmpty else { throw LedgerError.emptyName }
             guard category.revision == 1 else { throw invalid(unrevised) }
             guard categories.indices.contains(category.position) else { throw invalid(misplaced) }
         }
@@ -267,6 +277,18 @@ extension ImportBatch {
                 throw invalid("The file rows are not numbered from zero, each with a number of its own.")
             }
         }
+        // A row's ID is made from the file's digest and the row's ordinal, so it says which
+        // record the row is. Numbers that are each used once can still be exchanged: the
+        // first and the fourth row with each other's ordinal, and their entries with them,
+        // agreed on every count above and below, and deleting the fourth record's entry
+        // then marked the receipt's first row. The ID is of the ordinal the row carries.
+        for row in rows {
+            guard row.id == ImportIdentity.recordID(
+                tag: "receipt-row", fileDigest: fileDigest, key: ["\(row.ordinal)"]
+            ) else {
+                throw invalid("A file row does not carry the ID of its number in the file.")
+            }
+        }
 
         var linkedEntries = Set<UUID>()
         for row in rows {
@@ -290,6 +312,13 @@ extension ImportBatch {
                       entry.receiptID == receiptID, entry.sourceOrdinal == row.ordinal,
                       entry.day == row.day, linkedEntries.insert(entryID).inserted else {
                     throw invalid("An applied file row does not match the entry made from it.")
+                }
+                // The entry's ID is made from the digest and the ordinal as well, so a
+                // later import of the file finds the entry of each record under it.
+                guard entryID == ImportIdentity.recordID(
+                    tag: "transaction", fileDigest: fileDigest, key: ["\(row.ordinal)"]
+                ) else {
+                    throw invalid("An entry made from a file row does not carry the ID of that row's number in the file.")
                 }
                 // The receipt keeps the row's fields as the file has them, and they are
                 // read here the way the file was: through the decoder that set its rows
@@ -367,11 +396,25 @@ extension ImportBatch {
             contributions += entry.reportingAmount
         }
         var closed = Set<UUID>()
+        var closingOrdinals = Set<Int>()
         var closingValue: Amount? = .zero
         for closing in closings {
             guard accountCurrencies[closing.accountID] == closing.currency,
                   closed.insert(closing.accountID).inserted else {
                 throw invalid("A closing balance has no account of its own.")
+            }
+            // A closing row is a record of the file's balance table, and the receipt keeps
+            // it as the file reader takes one: numbered by its place in that table, with
+            // the name the file gives the account and a balance within the limits of a
+            // typed amount. The sums below hold for a row numbered -1, for one without a
+            // name, and, with the opening moved along, for a balance longer than any the
+            // reader takes. Its currency is its account's, which is a valid code.
+            guard closings.indices.contains(closing.ordinal), closingOrdinals.insert(closing.ordinal).inserted else {
+                throw invalid("The closing balances are not numbered from zero, each with a number of its own.")
+            }
+            guard !closing.name.isEmpty else { throw invalid("A closing balance names no account.") }
+            guard closing.balance.isWithinInputBounds else {
+                throw invalid("A closing balance has too many digits.")
             }
             guard let opening = openingAmounts[closing.accountID] else {
                 throw invalid("A closing balance has no opening balance to work back to.")
