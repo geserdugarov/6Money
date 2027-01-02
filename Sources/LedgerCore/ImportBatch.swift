@@ -47,13 +47,13 @@ extension ImportBatch {
     /// it cannot leave a ledger that fails to load, or one that contradicts its own receipt.
     ///
     /// The batch is a value with public fields. What the planner works out is checked again
-    /// here: every file row carries the day of its own date field and keeps to the cutoff
-    /// day, an applied row and its entry name each other, the fields that row keeps read as
-    /// a record the file decoder takes and are the ones its fingerprint was made from, the
-    /// entry moves what those fields record and carries their note and tags, the income or
-    /// expense made from a row is worth what that row records, each account reaches the
-    /// closing balance the receipt records
-    /// for it, and closing balances come with an opening value that, with the entries, makes
+    /// here: the file rows are numbered from zero without a gap, every one carries the day
+    /// of its own date field and keeps to the cutoff day, an applied row and its entry name
+    /// each other, the fields that row keeps read as a record the file decoder takes and
+    /// are the ones its fingerprint was made from, the entry moves what those fields record
+    /// and carries their note and tags, the income or expense made from a row is worth what
+    /// that row records, each account reaches the closing balance the receipt records for
+    /// it, and closing balances come with an opening value that, with the entries, makes
     /// what they are worth.
     ///
     /// The records are new, so each starts at its first revision, and the order they bring
@@ -252,6 +252,19 @@ extension ImportBatch {
             case .transfer:
                 return holds(entry.postings[0], first.amount.negated, first.currency)
                     && holds(entry.postings[1], second.amount, second.currency)
+            }
+        }
+
+        // An ordinal is the row's place among the file's transaction records, counted from
+        // zero, and every such record has a row here, applied or set aside. So the ordinals
+        // are the places of `rows`, each one once. A later import knows a record by its
+        // ordinal, and the record IDs are derived from it: a row and its entry that both
+        // said -2 agreed with each other and were committed, and the receipt then named a
+        // record that no file has.
+        var ordinals = Set<Int>()
+        for row in rows {
+            guard rows.indices.contains(row.ordinal), ordinals.insert(row.ordinal).inserted else {
+                throw invalid("The file rows are not numbered from zero, each with a number of its own.")
             }
         }
 

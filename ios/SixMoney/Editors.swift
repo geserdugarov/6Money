@@ -149,7 +149,7 @@ struct AccountEditView: View {
                     Button("Save") {
                         // The draft is the fields as they are at the tap.
                         let draft = AccountDraft(
-                            name: name, currency: currency.trimmingCharacters(in: .whitespaces).uppercased(),
+                            name: name, currency: CurrencyCode.typed(currency),
                             icon: icon, color: color
                         )
                         let revision = revision

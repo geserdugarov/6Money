@@ -220,14 +220,23 @@ final class EditingTests: XCTestCase {
         let app = launch(["-ephemeral"])
         assertExists(app.buttons["Import a 1Money CSV"], "A ledger that holds nothing offers the import")
 
-        // A category alone is enough for the import to be refused, so it is not offered.
+        // Without an account there is no entry to start. The sheet says so and leads back
+        // to Accounts. It used to open the picker, and then a form that no Save could leave.
         app.tabBars.buttons["Transactions"].tap()
         app.buttons["Add entry"].tap()
+        assertExists(app.buttons["Go to Accounts"], "The entry sheet points to the Accounts tab")
+        assertExists(element(app, containing: "Add one on the Accounts tab"), "It says what a new entry needs")
+        XCTAssertFalse(app.buttons["EXPENSE"].exists, "No entry type is offered")
+        app.buttons["Go to Accounts"].tap()
+        assertExists(app.buttons["Import a 1Money CSV"], "The sheet closes on the Accounts tab")
+
+        // A category alone is enough for the import to be refused, so it is not offered.
+        app.tabBars.buttons["Categories"].tap()
         app.buttons["New category"].tap()
         app.textFields["Name"].tap()
         app.textFields["Name"].typeText("Food")
         app.buttons["Save"].tap()
-        app.buttons["Cancel"].tap()
+        assertExists(button(app, startingWith: "Food"), "The category has its tile")
         app.tabBars.buttons["Accounts"].tap()
         assertExists(app.staticTexts["No accounts yet"], "There is still no account")
         XCTAssertFalse(app.buttons["Import a 1Money CSV"].exists, "The import is not offered to a ledger with a category")
@@ -237,6 +246,15 @@ final class EditingTests: XCTestCase {
         app.textFields["Name"].tap()
         app.textFields["Name"].typeText("Wallet")
         app.buttons["Save"].tap()
+
+        // One expense, for the archived account to keep.
+        app.tabBars.buttons["Categories"].tap()
+        button(app, startingWith: "Food").tap()
+        assertExists(app.buttons["Account, Wallet"], "With an account, the tile starts an entry on it")
+        app.buttons["5"].tap()
+        app.buttons["Save"].tap()
+        app.tabBars.buttons["Accounts"].tap()
+
         button(app, startingWith: "Wallet, ").tap()
         app.buttons["account-action-Edit"].tap()
         scrollToAndTap(app, "Archive account")
@@ -246,11 +264,43 @@ final class EditingTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["No accounts yet"].exists)
         XCTAssertFalse(app.buttons["Import a 1Money CSV"].exists, "No import is offered")
         assertExists(button(app, startingWith: "Wallet, "), "The archived account is listed")
-        XCTAssertEqual(button(app, startingWith: "Wallet, ").label, "Wallet, 0\(gap)$", "Archiving took its star")
+        XCTAssertEqual(button(app, startingWith: "Wallet, ").label, "Wallet, \(minus)5\(gap)$", "Archiving took its star")
         keepScreenshot(of: app, named: "accounts-all-archived")
+
+        // A category tile opened a new entry with no account and an empty account menu. It
+        // took an amount, and every Save said that the account no longer exists.
+        app.tabBars.buttons["Categories"].tap()
+        button(app, startingWith: "Food").tap()
+        assertExists(app.buttons["Go to Accounts"], "The entry sheet points to the Accounts tab")
+        assertExists(element(app, containing: "Restore one on the Accounts tab"), "It says what a new entry needs")
+        XCTAssertFalse(app.buttons["Account, none"].exists, "No form without an account is opened")
+        XCTAssertFalse(app.buttons["Save"].exists, "Nothing there can be saved")
+        keepScreenshot(of: app, named: "entry-no-active-account")
+        app.buttons["Cancel"].tap()
+        // The same from the button that starts with the picker.
+        app.tabBars.buttons["Transactions"].tap()
+        app.buttons["Add entry"].tap()
+        assertExists(app.buttons["Go to Accounts"], "The picker is not offered either")
+        XCTAssertFalse(app.buttons["EXPENSE"].exists, "No entry type is offered")
+        app.buttons["Cancel"].tap()
+        // The entry that is on the archived account still opens, and saves.
+        let kept = button(app, startingWith: "Expense, Food, Wallet")
+        assertExists(kept, "The archived account keeps its entry")
+        kept.tap()
+        assertExists(app.buttons["Delete entry"], "The stored entry opens for editing")
+        XCTAssertFalse(app.buttons["Go to Accounts"].exists)
+        app.buttons["Clear"].tap()
+        app.buttons["7"].tap()
+        app.buttons["Save"].tap()
+        assertExists(button(app, startingWith: "Expense, Food, Wallet, \(minus)7\(gap)$"), "Its edit is saved")
+        // From the sheet to where an account is restored.
+        app.buttons["Add entry"].tap()
+        app.buttons["Go to Accounts"].tap()
+        assertExists(app.staticTexts["Every account is archived"], "The sheet closes on the Accounts tab")
+
         app.buttons["Restore Wallet"].tap()
         XCTAssertTrue(app.buttons["Restore Wallet"].waitForNonExistence(timeout: 5), "The row left the archived list")
-        assertExists(element(app, labelled: "Wallet, 0\(gap)$"), "The account is back in the list")
+        assertExists(element(app, labelled: "Wallet, \(minus)7\(gap)$"), "The account is back in the list")
         XCTAssertFalse(app.staticTexts["Every account is archived"].exists)
         XCTAssertFalse(app.buttons["Archived (1)"].exists)
 

@@ -127,4 +127,53 @@ func day(_ iso: String) -> LedgerDay {
         // Back under USD the first quote is still there.
         #expect(inputs.rates(for: ["EUR"], in: "USD") == ["EUR": amount("1.25")])
     }
+
+    /// The import screen kept one message for all its rate fields and took it away when any
+    /// of them changed. A paste refused over a euro rate stopped being mentioned once a
+    /// pound rate was typed, with the euro field still holding what it held before. The
+    /// same paste refused again left the message as it was, so nothing brought it back
+    /// into view.
+    @Test func refusedPasteBelongsToItsRateField() {
+        var inputs = RateInputs()
+        inputs.setText("1,25", for: "EUR", in: "USD")
+        #expect(inputs.latestRefusal == nil)
+        #expect(inputs.refusal(for: "EUR", in: "USD") == nil)
+
+        inputs.refuse("Nothing was pasted.", for: "EUR", in: "USD")
+        let first = inputs.refusal(for: "EUR", in: "USD")
+        #expect(first?.message == "Nothing was pasted.")
+        #expect(inputs.latestRefusal == first)
+        #expect(inputs.refusal(for: "GBP", in: "USD") == nil)
+        #expect(inputs.refusal(for: "EUR", in: "JPY") == nil)
+        #expect(inputs.text(for: "EUR", in: "USD") == "1,25")
+
+        // Another field changes, under this default currency and under another one.
+        inputs.setText("1,4", for: "GBP", in: "USD")
+        inputs.setText("160", for: "EUR", in: "JPY")
+        #expect(inputs.refusal(for: "EUR", in: "USD") == first)
+        // The field is given the text it holds, as a field is when it takes the keyboard.
+        inputs.setText("1,25", for: "EUR", in: "USD")
+        #expect(inputs.refusal(for: "EUR", in: "USD") == first)
+
+        // The same paste again is another refusal, for the screen to show again.
+        inputs.refuse("Nothing was pasted.", for: "EUR", in: "USD")
+        let second = inputs.refusal(for: "EUR", in: "USD")
+        #expect(second?.message == first?.message)
+        #expect(second != first)
+        #expect((second?.number ?? 0) > (first?.number ?? 0))
+
+        // A refusal in another field takes its place: the screen says it under that one.
+        inputs.refuse("Nothing was pasted.", for: "GBP", in: "USD")
+        #expect(inputs.refusal(for: "EUR", in: "USD") == nil)
+        #expect(inputs.refusal(for: "GBP", in: "USD") == inputs.latestRefusal)
+        #expect((inputs.latestRefusal?.number ?? 0) > (second?.number ?? 0))
+
+        // It ends when its own field changes.
+        inputs.setText("1,2", for: "EUR", in: "USD")
+        #expect(inputs.latestRefusal != nil)
+        inputs.setText("1,45", for: "GBP", in: "USD")
+        #expect(inputs.latestRefusal == nil)
+        #expect(inputs.refusal(for: "GBP", in: "USD") == nil)
+        #expect(inputs.rates(for: ["EUR", "GBP"], in: "USD") == ["EUR": amount("1.2"), "GBP": amount("1.45")])
+    }
 }

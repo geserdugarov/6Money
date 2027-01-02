@@ -35,12 +35,13 @@ struct ImportView: View {
     @State private var cutoff: LedgerDay?
     /// Each typed rate belongs to the default currency it was typed for. Another default
     /// currency starts with empty fields.
+    ///
+    /// The rates also keep why text pasted into one of their fields was refused. That is
+    /// said under the field it was pasted into, which can be a screen away from the Import
+    /// button and its message, until that field changes. The form scrolls to the line at
+    /// each refusal: the field sits right above the keyboard, and a line under it is behind
+    /// the keys.
     @State private var rates = RateInputs()
-    /// Why text pasted into a rate field was refused. It is shown with the rates, which can
-    /// be a screen away from the Import button and its message. The form scrolls to it: the
-    /// field that was pasted into sits right above the keyboard, and a line under the field
-    /// is behind the keys.
-    @State private var rateProblem: String?
     private static let rateProblemRow = "rate-problem"
     @State private var problem: String?
     @State private var imported: Int?
@@ -80,8 +81,8 @@ struct ImportView: View {
                         }
                     }
                 }
-                .onChange(of: rateProblem) { _, problem in
-                    guard problem != nil else { return }
+                .onChange(of: rates.latestRefusal?.number) { _, refusal in
+                    guard refusal != nil else { return }
                     withAnimation {
                         form.scrollTo(ImportView.rateProblemRow, anchor: .bottom)
                     }
@@ -123,7 +124,7 @@ struct ImportView: View {
     }
 
     private var reportingCurrency: String {
-        currency.trimmingCharacters(in: .whitespaces).uppercased()
+        CurrencyCode.typed(currency)
     }
 
     @ViewBuilder
@@ -221,21 +222,20 @@ struct ImportView: View {
                             placeholder: "0",
                             text: Binding(
                                 get: { rates.text(for: code, in: reportingCurrency) },
-                                set: {
-                                    rates.setText($0, for: code, in: reportingCurrency)
-                                    rateProblem = nil
-                                }
+                                set: { rates.setText($0, for: code, in: reportingCurrency) }
                             ),
                             label: "\(code) rate", alignsTrailing: true, identifier: "import-rate-\(code)"
-                        ) { rateProblem = $0 }
+                        ) { rates.refuse($0, for: code, in: reportingCurrency) }
                         Text(reportingCurrency).foregroundStyle(.secondary)
                     }
-                }
-                if let rateProblem {
-                    Text(rateProblem)
-                        .font(.footnote)
-                        .foregroundStyle(Theme.expense)
-                        .id(ImportView.rateProblemRow)
+                    // Under the field that refused the paste, and there until that field
+                    // changes. Another rate typed meanwhile leaves it.
+                    if let refusal = rates.refusal(for: code, in: reportingCurrency) {
+                        Text(refusal.message)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.expense)
+                            .id(ImportView.rateProblemRow)
+                    }
                 }
             } header: {
                 Text("Exchange rates")

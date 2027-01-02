@@ -204,6 +204,52 @@ func fixtureText(_ name: String) throws -> String {
         #expect(ImportPlanner.preview(export).proposedReportingCurrency == "EUR")
     }
 
+    /// A currency field was put in capitals as a whole before it was checked. Capitals of a
+    /// long s are `S` and those of `ß` are `SS`, so `uſd` was read as USD and the two
+    /// characters `ßD` as the code SSD: a row or a balance in a currency its field does not
+    /// name.
+    @Test func currencyFieldIsAsciiLettersBeforeItIsPutInCapitals() throws {
+        #expect(CurrencyCode.legacyCSV("usd") == "USD")
+        #expect(CurrencyCode.legacyCSV("Usd") == "USD")
+        #expect(CurrencyCode.legacyCSV("USDT") == "USDT")
+        #expect(CurrencyCode.legacyCSV("abcdef") == "ABCDEF")
+        for field in [
+            "u\u{017F}d", "\u{00DF}D", "u\u{00DF}", "\u{FB01}at", "us\u{0131}", "\u{FF35}SD", "USD ", " usd", "us",
+            "abcdefg", "us1", "", "U.S", "u\u{0301}sd",
+        ] {
+            #expect(CurrencyCode.legacyCSV(field) == nil, "\(field.debugDescription)")
+        }
+        // A typed code loses the space around it and nothing else.
+        #expect(CurrencyCode.typed(" usd ") == "USD")
+        #expect(CurrencyCode.typed("u\u{017F}d") == "U\u{017F}D")
+        #expect(!CurrencyCode.isValid(CurrencyCode.typed("u\u{017F}d")))
+        #expect(!CurrencyCode.isValid(CurrencyCode.typed("\u{00DF}d")))
+
+        // A transaction with such a field is set aside, with the field as the file has it.
+        let export = try LegacyExport(data: exportData(
+            rows: [
+                "02.03.2024,Expense,Jar,Props,3,u\u{017F}d,3,USD,,",
+                "02.03.2024,Expense,Jar,Props,3,USD,3,\u{00DF}D,,",
+                "02.03.2024,Expense,Jar,Props,3,usd,3,Usd,,",
+            ],
+            closings: ["Jar,7,usd"]
+        ))
+        #expect(export.invalidRows.map(\.reason) == [
+            "Unreadable currency “u\u{017F}d”", "Unreadable second currency “\u{00DF}D”",
+        ])
+        #expect(export.transactions.map(\.ordinal) == [2])
+        #expect(export.transactions.map(\.currency) == ["USD"])
+        #expect(export.transactions.map(\.currency2) == ["USD"])
+        #expect(export.closings.map(\.currency) == ["USD"])
+
+        // A balance with one stops the import, as any unreadable balance row does.
+        for field in ["u\u{017F}d", "\u{00DF}D"] {
+            #expect(throws: LegacyExportError.invalidClosingRow(record: 1, field: "currency", value: field)) {
+                try LegacyExport(data: exportData(rows: [], closings: ["Jar,7,\(field)"]))
+            }
+        }
+    }
+
     @Test func malformedFirstBalanceCannotStandInForTheClosingHeader() throws {
         let transactions = """
         DATE,TYPE,FROM ACCOUNT,TO ACCOUNT / TO CATEGORY,AMOUNT,CURRENCY,AMOUNT 2,CURRENCY 2,TAGS,NOTES

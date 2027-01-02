@@ -840,7 +840,9 @@ func exportData(rows: [String], closings: [String]) -> Data {
         refused(mismatch) { ($0.rows[0].entryID, $0.rows[3].entryID) = ($0.rows[3].entryID, $0.rows[0].entryID) }
         refused(mismatch) { $0.rows[0].entryID = $0.rows[1].entryID }
         refused(mismatch) { $0.entries[income].day = day("2024-02-29") }
-        refused(mismatch) { $0.rows[3].ordinal = 7 }
+        // Two rows with each other's number: the file still has both, and neither is the
+        // one its entry was made from.
+        refused(mismatch) { ($0.rows[0].ordinal, $0.rows[3].ordinal) = (3, 0) }
         refused(mismatch) { $0.entries[income].sourceOrdinal = 0 }
         refused(mismatch) { $0.entries[income].receiptID = UUID() }
         refused(mismatch) { $0.entries[income].receiptID = nil }
@@ -860,6 +862,75 @@ func exportData(rows: [String], closings: [String]) -> Data {
         try store.apply(.importBatch(batch))
         try store.apply(.deleteEntry(batch.entries[income].id))
         #expect(try store.receiptRows(changedAfter: 0).map(\.outcome) == [.applied, .applied, .applied, .deleted])
+    }
+
+    /// A receipt row is known by its ordinal, the place of its record among the file's
+    /// transactions, counted from zero. A row and its entry that both said -2 agreed with
+    /// each other, so the batch was committed, and the receipt then named a record the
+    /// file does not have under IDs that were derived from ordinal zero.
+    @Test func fileRowsAreNumberedFromZeroWithoutAGap() throws {
+        let numbering = "The file rows are not numbered from zero, each with a number of its own."
+        let store = try LedgerStore(path: ":memory:", defaultCurrency: "USD")
+        func refused(_ batch: ImportBatch, _ change: (inout ImportBatch) -> Void) {
+            var broken = batch
+            change(&broken)
+            #expect(throws: LedgerError.invalidImport(numbering)) { try broken.validate() }
+            #expect(throws: LedgerError.invalidImport(numbering)) { try store.apply(.importBatch(broken)) }
+        }
+
+        // One row and the entry made from it.
+        let single = try ImportPlanner.plan(
+            try LegacyExport(data: exportData(
+                rows: ["02.03.2024,Expense,Stage wallet,Props,3,USD,3,USD,,"], closings: ["Stage wallet,7,USD"]
+            )),
+            options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-02"))
+        )
+        #expect(single.rows.map(\.ordinal) == [0])
+        #expect(single.entries.map(\.sourceOrdinal) == [0])
+        for ordinal in [-2, -1, 1, Int.max, Int.min] {
+            refused(single) {
+                $0.rows[0].ordinal = ordinal
+                $0.entries[0].sourceOrdinal = ordinal
+            }
+        }
+
+        // Rows that were set aside are records of the file too, and count.
+        let mixed = try ImportPlanner.plan(
+            try LegacyExport(data: exportData(
+                rows: [
+                    "02.03.2024,Expense,Stage wallet,Props,abc,USD,1,USD,,",
+                    "02.03.2024,Expense,Stage wallet,Props,3,USD,3,USD,,",
+                    "31.02.2024,Expense,Stage wallet,Props,3,USD,3,USD,,",
+                ],
+                closings: ["Stage wallet,7,USD"]
+            )),
+            options: ImportOptions(reportingCurrency: "USD", cutoffDay: day("2024-03-02"))
+        )
+        #expect(mixed.rows.map(\.ordinal) == [0, 1, 2])
+        #expect(mixed.rows.map(\.outcome) == [.skippedWithError, .applied, .skippedWithError])
+        // A skipped row outside the file, one that repeats the applied row's number, and a
+        // gap where a skipped row was left out.
+        refused(mixed) { $0.rows[2].ordinal = 3 }
+        refused(mixed) { $0.rows[0].ordinal = -1 }
+        refused(mixed) { $0.rows[0].ordinal = 1 }
+        refused(mixed) { $0.rows[2].ordinal = 0 }
+        refused(mixed) { $0.rows.remove(at: 0) }
+        // The applied row and its entry moved together to a number no record has.
+        refused(mixed) {
+            $0.rows[1].ordinal = 5
+            $0.entries[0].sourceOrdinal = 5
+        }
+        #expect(try store.changeSequence() == 0)
+        #expect(store.snapshot.acceptsImport)
+        #expect(try store.receiptRows(changedAfter: 0).isEmpty)
+
+        // The rows are told apart by their number, not by where they stand in the batch.
+        var reordered = mixed
+        reordered.rows.reverse()
+        try reordered.validate()
+        try store.apply(.importBatch(reordered))
+        #expect(try store.receiptRows(changedAfter: 0).map(\.ordinal) == [0, 1, 2])
+        #expect(try store.receiptRows(changedAfter: 0).map(\.outcome) == [.skippedWithError, .applied, .skippedWithError])
     }
 
     /// The CSV grammar takes a zero amount, and the ledger asked for more than zero on every

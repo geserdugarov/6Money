@@ -32,6 +32,37 @@ import Testing
         #expect(NumberInput.insertion(of: " \r\n ") == .insert(""))
     }
 
+    /// `1` and `250` were on the clipboard as two items. The field was handed them joined
+    /// into `1 250`, which has no line break to refuse it by, and a rate of 1250 was saved.
+    @Test func textInTwoItemsIsRefused() {
+        let pasted: [[String]] = [
+            ["1", "250"], ["1,25", "9"], ["1", "", "250"], ["1\n", "250"], [" 1 ", "\n", " 250 "],
+            ["1", "2", "3"], ["total", "12"], ["1 250", "1 250"],
+        ]
+        for items in pasted {
+            #expect(NumberInput.insertion(of: items) == .refuse, "\(items)")
+        }
+        // Joined as the field got them, the first one is a number.
+        #expect(NumberInput.insertion(of: "1 250") == .insert("1 250"))
+        // One item is read as its text is, two lines included.
+        #expect(NumberInput.insertion(of: ["1\n250"]) == .refuse)
+    }
+
+    /// One number is one item, also beside an item that holds nothing, and a grouped
+    /// number is still one number.
+    @Test func oneItemGoesInAsItsTextDoes() {
+        #expect(NumberInput.insertion(of: ["1 250,5"]) == .insert("1 250,5"))
+        #expect(NumberInput.insertion(of: ["1 250\r\n"]) == .insert("1 250"))
+        #expect(NumberInput.insertion(of: [" 12 "]) == .insert(" 12 "))
+        #expect(NumberInput.insertion(of: ["1 250", ""]) == .insert("1 250"))
+        #expect(NumberInput.insertion(of: ["", "1 250,5\n", " \n"]) == .insert("1 250,5"))
+        // Nothing to paste puts nothing in.
+        #expect(NumberInput.insertion(of: []) == .insert(""))
+        #expect(NumberInput.insertion(of: [""]) == .insert(""))
+        #expect(NumberInput.insertion(of: ["", "\n"]) == .insert(""))
+        #expect(NumberInput.refusal.hasSuffix("Nothing was pasted."))
+    }
+
     /// Keys, erasing, and a paste of one line are passed through as they are. Whether the
     /// field then holds a number is for Save to say.
     @Test func textWithoutABreakIsLeftAlone() {

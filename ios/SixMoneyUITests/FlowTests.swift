@@ -448,6 +448,90 @@ final class FlowTests: XCTestCase {
         assertExists(dollars, "The balances are totalled at the typed rate")
     }
 
+    /// The import screen had one line for a paste that a rate field refused, and typing any
+    /// rate took it away. With a euro and a pound rate to enter, a paste refused over the
+    /// euro rate was no longer mentioned once the pound rate was typed, while the euro
+    /// field still held what it held before. The clipboard here holds `1` and `250` as two
+    /// items, which the field was handed as `1 250`.
+    @MainActor
+    func testRefusedImportRatePasteStaysWithItsField() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("two-rates-\(UUID().uuidString).csv")
+        let rows = [
+            #""DATE","TYPE","FROM ACCOUNT","TO ACCOUNT / TO CATEGORY","AMOUNT","CURRENCY","AMOUNT 2","CURRENCY 2","TAGS","NOTES""#,
+            #""02.03.2024","Expense","Stage wallet","Set supplies","3","USD","3","USD","","""#,
+            ",", ",",
+            #""NAME","BALANCE","CURRENCY""#,
+            #""Stage wallet","20","USD""#,
+            #""Euro tin","4","EUR""#,
+            #""Pound tin","10","GBP""#,
+            ",",
+        ]
+        try Data(rows.joined(separator: "\n").utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let app = launch("-ephemeral", "-importFile", file.path)
+        let euro = app.textFields["import-rate-EUR"]
+        let pound = app.textFields["import-rate-GBP"]
+        assertExists(euro, "A rate is asked for the euro")
+        assertExists(pound, "And one for the pound")
+        euro.tap()
+        euro.typeText("1.25")
+
+        func paste(_ items: [String], into field: XCUIElement) {
+            UIPasteboard.general.strings = items
+            XCTAssertEqual(UIPasteboard.general.numberOfItems, items.count, "The clipboard holds each text as an item")
+            let spot = field.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+            let command = app.menuItems["Paste"]
+            for _ in 0..<3 where !command.exists {
+                spot.tap()
+                _ = command.waitForExistence(timeout: 2)
+            }
+            assertExists(command, "The edit menu offers Paste")
+            command.tap()
+        }
+        let refusal = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "The text on the clipboard is more than one line or more than one item")
+        ).firstMatch
+        func isAboveTheKeys() -> Bool {
+            let keys = app.keyboards.firstMatch.frame
+            let shown = NSPredicate { _, _ in refusal.exists && refusal.frame.maxY <= keys.minY && refusal.frame.minY > 0 }
+            return XCTWaiter().wait(for: [expectation(for: shown, evaluatedWith: nil)], timeout: 5) == .completed
+        }
+
+        paste(["1", "250"], into: euro)
+        assertExists(refusal, "The form says why nothing was pasted")
+        XCTAssertTrue(isAboveTheKeys(), "The message is above the keyboard")
+        XCTAssertEqual(euro.value as? String, "1.25", "The euro rate is as it was")
+        // It is said under the euro field, which is above the pound field.
+        XCTAssertGreaterThan(refusal.frame.minY, euro.frame.minY)
+        XCTAssertLessThan(refusal.frame.maxY, pound.frame.maxY)
+
+        // The pound rate is typed. The euro field has not changed, and still says so.
+        pound.tap()
+        pound.typeText("1.4")
+        XCTAssertEqual(pound.value as? String, "1.4")
+        XCTAssertTrue(refusal.exists, "Typing another rate leaves the message of the euro field")
+        XCTAssertEqual(euro.value as? String, "1.25")
+        keepScreenshot(of: app, named: "import-rate-refusal-stays")
+
+        // Refused again in the pound field, the line moves under that field.
+        paste(["1", "250"], into: pound)
+        XCTAssertTrue(isAboveTheKeys(), "The message is above the keyboard again")
+        XCTAssertEqual(pound.value as? String, "1.4", "The pound rate is as it was")
+        XCTAssertGreaterThan(refusal.frame.minY, pound.frame.minY, "It is under the field that refused")
+        // The euro rate changes, which is not the field it is about. A tap at the end of
+        // a field puts the caret after its number.
+        euro.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        euro.typeText("5")
+        XCTAssertEqual(euro.value as? String, "1.255")
+        XCTAssertTrue(refusal.exists, "Typing another rate leaves the message of the pound field")
+        // It goes when its own field changes.
+        pound.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        pound.typeText("5")
+        XCTAssertTrue(refusal.waitForNonExistence(timeout: 5), "The message goes when its field changes")
+        XCTAssertEqual(pound.value as? String, "1.45")
+    }
+
     /// Cancel used to close the sheet while the import went on and saved the file afterwards.
     /// `-importDelay` keeps the import preparing long enough to cancel it there.
     @MainActor

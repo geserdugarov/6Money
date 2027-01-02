@@ -162,7 +162,7 @@ struct CurrencySettingView: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") {
-                    let entered = code.trimmingCharacters(in: .whitespaces).uppercased()
+                    let entered = CurrencyCode.typed(code)
                     let replaced = opened
                     model.start {
                         await save(entered, replacing: replaced)

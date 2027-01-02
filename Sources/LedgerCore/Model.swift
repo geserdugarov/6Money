@@ -222,8 +222,25 @@ public enum CurrencyCode {
 
     /// The code in a currency field of the legacy export, which may be in lowercase. Nil
     /// when the field holds no code.
+    ///
+    /// The field is three to six ASCII letters as the file has it, and only those are put
+    /// in capitals. Capitals of the whole text are another text: `uſd`, with a long s, came
+    /// out as `USD`, and the two characters `ßD` as `SSD`, so a row was booked in a currency
+    /// its field does not name.
     public static func legacyCSV(_ text: String) -> String? {
-        let code = text.uppercased()
+        let code = capitals(text)
         return isValid(code) ? code : nil
+    }
+
+    /// What a currency field holds once it is typed: the text without the space around it,
+    /// its ASCII letters in capitals. `isValid` then says whether that is a code. Any other
+    /// character stays as it was typed, so the field is refused with the text it shows.
+    public static func typed(_ text: String) -> String {
+        capitals(text.trimmingCharacters(in: .whitespaces))
+    }
+
+    /// The text with `a` to `z` in capitals and every other character as it is.
+    private static func capitals(_ text: String) -> String {
+        String(decoding: text.utf8.map { (0x61...0x7A).contains($0) ? $0 - 0x20 : $0 }, as: UTF8.self)
     }
 }

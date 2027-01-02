@@ -130,7 +130,16 @@ final class OtherWriterTests: XCTestCase {
     private func paste(
         _ text: String, into field: XCUIElement, on app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line
     ) {
-        UIPasteboard.general.string = text
+        paste(items: [text], into: field, on: app, file: file, line: line)
+    }
+
+    /// Pastes a clipboard that holds each of `items` as a text of its own.
+    @MainActor
+    private func paste(
+        items: [String], into field: XCUIElement, on app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        UIPasteboard.general.strings = items
+        XCTAssertEqual(UIPasteboard.general.numberOfItems, items.count, "The clipboard holds each text as an item", file: file, line: line)
         let spot = field.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
         let command = app.menuItems["Paste"]
         for _ in 0..<3 where !command.exists {
@@ -918,6 +927,53 @@ final class OtherWriterTests: XCTestCase {
         XCTAssertEqual(other.snapshot.rate(for: "EUR", on: today), try amount("1.15"))
     }
 
+    /// 9 USD are sent to a euro account and nothing is entered as received, so Save refuses.
+    /// Another connection then makes the unused euro account a dollar one. The next Save
+    /// read the file after its refusal, checked the form again, and booked a transfer of
+    /// 9 USD to 9 USD at that tap, in a form the screen had never shown.
+    @MainActor
+    func testTransferIsNotSavedInACurrencyItWasNotShownIn() throws {
+        let (scratch, other) = try emptyScratch()
+        _ = try other.apply(.createAccount(AccountDraft(name: "Wallet", currency: "USD", icon: "banknote", color: "green")))
+        let tin = try XCTUnwrap(try other.apply(.createAccount(
+            AccountDraft(name: "Tin", currency: "EUR", icon: "banknote", color: "blue")
+        )))
+
+        let app = launch(["-scratch", scratch, "-tab", "transactions"])
+        app.buttons["Add entry"].tap()
+        app.buttons["TRANSFER"].tap()
+        button(app, "BEGINSWITH", "Tin").tap()
+        assertExists(app.buttons["Account, Wallet"], "The transfer leaves the first account")
+        assertExists(app.buttons["Receiving account, Tin"], "It goes to the euro account")
+        type("9", on: app)
+        XCTAssertEqual(app.buttons["Sent amount"].value as? String, "9")
+        XCTAssertEqual(app.buttons["Received amount"].value as? String, "0")
+        let unreceived = app.staticTexts["Enter the amount the other account receives."]
+        app.buttons["Save"].tap()
+        assertExists(unreceived, "Two currencies need the amount that arrives")
+
+        // The tin has no entries, so its currency can still change.
+        try other.apply(.updateAccount(tin, AccountDraft(name: "Tin", currency: "USD", icon: "banknote", color: "blue")))
+        app.buttons["Save"].tap()
+        assertExists(
+            app.staticTexts["A currency changed while you were editing. Check the currencies and enter the amount again."],
+            "The form says why nothing was saved"
+        )
+        XCTAssertFalse(unreceived.exists, "The received amount is no longer what is missing")
+        assertExists(app.staticTexts["entry-amount"], "One amount is left, for both accounts")
+        XCTAssertEqual(app.staticTexts["entry-amount"].label, "0\(gap)$", "It is asked for again in dollars")
+        keepScreenshot(of: app, named: "transfer-currency-changed")
+        try other.refresh()
+        XCTAssertTrue(other.snapshot.entries.isEmpty, "Nothing was booked at that tap")
+
+        // Entered again under the currencies the form shows now, it is saved.
+        type("9", on: app)
+        app.buttons["Save"].tap()
+        assertExists(button(app, "BEGINSWITH", "Transfer from Wallet to Tin, 9"), "The transfer is listed")
+        try other.refresh()
+        XCTAssertEqual(other.snapshot.entries.map { $0.postings.map(\.amount) }, [[try amount("-9"), try amount("9")]])
+    }
+
     /// `1` and `250` on two lines were pasted into the rate field. The field has one line,
     /// and the system put a space where the break was before the app read its text: `1 250`
     /// is how a grouped 1250 is written, and Save stored a rate of 1250. The Balance field
@@ -955,6 +1011,33 @@ final class OtherWriterTests: XCTestCase {
         assertExists(app.staticTexts["Enter a number, such as 1,25."], "An empty field is no rate")
         try other.refresh()
         XCTAssertTrue(other.snapshot.rates.isEmpty, "No rate was saved")
+
+        // The same two numbers as two items of the clipboard. The field was handed them
+        // joined into `1 250`, with no break left to refuse them by.
+        field.typeText("7")
+        XCTAssertTrue(refusal.waitForNonExistence(timeout: 5), "The message goes with the next edit")
+        field.typeText(XCUIKeyboardKey.delete.rawValue)
+        XCTAssertEqual(field.value as? String, "0", "The field is empty again")
+        paste(items: ["1", "250"], into: field, on: app)
+        assertExists(refusal, "The form says why nothing was pasted")
+        XCTAssertEqual(field.value as? String, "0", "The two items were not put in as 1 250")
+        keepScreenshot(of: app, named: "rate-pasted-items")
+        app.buttons["Save"].tap()
+        assertExists(app.staticTexts["Enter a number, such as 1,25."], "An empty field is no rate")
+        try other.refresh()
+        XCTAssertTrue(other.snapshot.rates.isEmpty, "No rate was saved")
+        // One number beside an item that holds nothing is one number.
+        paste(items: ["7,5", ""], into: field, on: app)
+        let single = NSPredicate(format: "value == %@", "7,5")
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [expectation(for: single, evaluatedWith: field)], timeout: 5), .completed,
+            "The one number is pasted: \((field.value as? String ?? "").debugDescription)"
+        )
+        XCTAssertTrue(refusal.waitForNonExistence(timeout: 5), "Nothing says that nothing was pasted")
+        for _ in 0..<3 {
+            field.typeText(XCUIKeyboardKey.delete.rawValue)
+        }
+        XCTAssertEqual(field.value as? String, "0", "The field is empty again")
 
         // One line copied with the break that ends it is one number, grouped or not. It
         // goes in, and the message about the paste before it goes away.

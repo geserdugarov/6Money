@@ -33,7 +33,11 @@ struct EntrySheet: View {
 
     var body: some View {
         Group {
-            if !isPicking, form != nil {
+            if let obstacle = EntryObstacle(for: form, in: model.snapshot) {
+                // No account takes a new entry. The picker and the form would lead to a
+                // Save that nothing on the sheet can make succeed.
+                EntryObstacleView(obstacle: obstacle) { dismiss() }
+            } else if !isPicking, form != nil {
                 EntryFormView(
                     form: Binding(get: { form! }, set: { form = $0 }),
                     problem: $problem,
@@ -79,6 +83,44 @@ struct EntrySheet: View {
         }
         form = next
         isPicking = false
+    }
+}
+
+/// What the entry sheet shows while the ledger has no account for a new entry: why, and the
+/// way to the tab where an account is added or restored.
+struct EntryObstacleView: View {
+    @Environment(AppModel.self) private var model
+    var obstacle: EntryObstacle
+    var close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button("Cancel", action: close)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            Spacer()
+            VStack(spacing: 14) {
+                Text(obstacle.title)
+                    .font(.headline)
+                Text(obstacle.message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Go to Accounts") {
+                    model.tab = .accounts
+                    close()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.action)
+            }
+            .padding(.horizontal, 28)
+            Spacer()
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -562,8 +604,11 @@ struct EntryFormView: View {
     /// since, and a refusal that stays here never makes the app read the file. So the file
     /// is read, and a later state gets the draft to check once more. The form checks it as
     /// it checked the first: an entry saved again since its editor opened is still refused,
-    /// and so is an amount whose account or valuation has changed currency. The command
-    /// then names the entry's revision as before, for the store to check under its lock.
+    /// and so is an amount whose account or valuation has changed currency. So is a
+    /// transfer whose receiving account has, with nothing entered as received: the form
+    /// that was refused for that missing amount is a whole transfer in the later state, in
+    /// a currency it was never shown in. The command then names the entry's revision as
+    /// before, for the store to check under its lock.
     private func checkedDraft(of form: EntryForm) async throws -> EntryDraft {
         do {
             return try form.draft(in: model.snapshot)

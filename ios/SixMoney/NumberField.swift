@@ -7,8 +7,9 @@ import UIKit
 /// SwiftUI's own field reports its text after each change. By then the system has put a
 /// space where pasted text had a line break: `1` and `250` on two lines read `1 250`, which
 /// is how a grouped 1250 is written, and that was saved as a rate. The text field under it
-/// hands a paste to its paste delegate first, with the text as the clipboard holds it. So
-/// this field is that control, and what is pasted is read there, break and all.
+/// hands a paste to its paste delegate first, with the text of each item on the clipboard
+/// as the clipboard holds it. So this field is that control, and what is pasted is read
+/// there, break and all, and item by item.
 struct NumberField: UIViewRepresentable {
     var placeholder: String
     @Binding var text: String
@@ -112,15 +113,49 @@ struct NumberField: UIViewRepresentable {
             }
         }
 
-        /// Asked to put pasted text in, with the text as the clipboard holds it: `1\n250`
-        /// arrives with its break. The field leaves the change to this method, so the text
-        /// that is taken is put in here and reported as a change.
+        /// What the combination step made of the clipboard, for the paste that follows it.
+        private var combined: NumberInput.Insertion?
+
+        /// Asked to make one text of the items on the clipboard, before that text is pasted.
+        /// The texts arrive as the clipboard holds them, one for each item: `1\n250` with
+        /// its break, and `1` and `250` as two.
+        ///
+        /// This is the one place that sees both. Left to the field, the two items were
+        /// joined into `1 250` on the iOS 27.3 Simulator, and a text that is returned from
+        /// here has a space where it had a break by the time it is pasted: `1\n250` came
+        /// back as `1 250`. Either is a grouped 1250 to whatever reads it later. So what
+        /// the field does with the clipboard is settled here, and kept for the paste.
+        func textPasteConfigurationSupporting(
+            _ textPasteConfigurationSupporting: UITextPasteConfigurationSupporting,
+            combineItemAttributedStrings itemStrings: [NSAttributedString], for textRange: UITextRange
+        ) -> NSAttributedString {
+            let items = itemStrings.map(\.string)
+            let insertion = NumberInput.insertion(of: items)
+            combined = insertion
+            switch insertion {
+            case .insert(let text):
+                return NSAttributedString(string: text)
+            case .refuse:
+                // Not what is pasted: the paste below is refused. Something is handed on,
+                // so that the paste is asked for at all.
+                return NSAttributedString(string: items.joined(separator: "\n"))
+            }
+        }
+
+        /// Asked to put pasted text in. The field leaves the change to this method, so the
+        /// text that is taken is put in here and reported as a change.
+        ///
+        /// What to take was settled above, from the clipboard's own texts. The text handed
+        /// over here is read only where nothing was: without the step above, a single item
+        /// arrives with its break.
         func textPasteConfigurationSupporting(
             _ textPasteConfigurationSupporting: UITextPasteConfigurationSupporting,
             performPasteOf attributedString: NSAttributedString, to textRange: UITextRange
         ) -> UITextRange {
+            let insertion = combined ?? NumberInput.insertion(of: attributedString.string)
+            combined = nil
             guard let field = textPasteConfigurationSupporting as? UITextField else { return textRange }
-            switch NumberInput.insertion(of: attributedString.string) {
+            switch insertion {
             case .insert(let text):
                 field.replace(textRange, withText: text)
                 changed(field)

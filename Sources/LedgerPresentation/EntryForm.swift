@@ -273,7 +273,9 @@ public struct EntryForm: Sendable, Equatable {
     /// True while a transfer shows one amount for both sides and a key has been typed into
     /// it there. That key entered what both accounts move, so it dropped the received
     /// amount held out of sight, and a choice of account that brings a stored transfer back
-    /// to its own two accounts hands the one amount to the second field.
+    /// to its own two accounts hands the one amount to the second field. A key that the
+    /// keypad does not take, such as the equals key with nothing to work out, is no such
+    /// key.
     ///
     /// A received amount can be empty without that key: the receiving account was one in
     /// another currency for a while, a currency changed somewhere else, or the field's own
@@ -433,9 +435,17 @@ public struct EntryForm: Sendable, Equatable {
     /// a typed one as well. An amount held for an account that is no longer in the
     /// transfer is not moved. Between two currencies both fields show all along, and the
     /// amounts are swapped or emptied where the accounts change.
+    ///
+    /// An account keeps a field that was emptied as well. With 10 sent from A, and the 9
+    /// that B receives erased, B as the source by way of a third account read 10 sent and
+    /// asked for what A receives: only a held amount that had digits was moved. Turned
+    /// around in one step, B is asked what it sends and A receives its 10. The one case in
+    /// which nothing is held for either account is a key typed into the one amount. That
+    /// key entered what both accounts move, so the amount stays where it is and
+    /// `receive` hands it to the second field.
     private mutating func keepAmountsWithTheirAccounts(in snapshot: LedgerSnapshot) {
         guard needsCounterAmount(in: snapshot) else { return }
-        if let held = counterAmountAccountID, held == accountID, !counterAmount.isEmpty,
+        if let held = counterAmountAccountID, held == accountID, !oneAmountIsTyped,
            let currency = currency(in: snapshot), currency == counterCurrency(in: snapshot),
            amountCurrency == currency, counterAmountCurrency == currency {
             (amount, counterAmount) = (counterAmount, amount)
@@ -561,10 +571,20 @@ public struct EntryForm: Sendable, Equatable {
     /// to be valued in a default currency the ledger no longer has. Such an amount cannot be
     /// saved: the digits would be booked in the account's new currency, or valued in the new
     /// default one without the refusal a ledger that had not been refreshed would give.
+    ///
+    /// The receiving side of a transfer counts with its field empty too. The form showed
+    /// that field, or left it out, for the currency the account had. 9 USD sent to a euro
+    /// account with nothing entered as received cannot be saved. Once another writer has
+    /// made that account a dollar one, the same form is a whole transfer of 9 USD, which
+    /// nobody was shown: Save read the file after its first refusal, checked the form
+    /// again, and booked it. An empty amount on the entry's own account saves nothing in
+    /// any currency, so it is not looked at, and neither is the receiving side while no
+    /// account is chosen for it.
     public func hasStaleAmounts(in snapshot: LedgerSnapshot) -> Bool {
         if !amount.isEmpty, amountCurrency != currency(in: snapshot) { return true }
         if kind == .transfer {
-            return !counterAmount.isEmpty && counterAmountCurrency != counterCurrency(in: snapshot)
+            guard counterAccountID != nil || !counterAmount.isEmpty else { return false }
+            return counterAmountCurrency != counterCurrency(in: snapshot)
         }
         return !amount.isEmpty && reportingCurrency != snapshot.reportingCurrency
     }
@@ -627,10 +647,14 @@ public struct EntryForm: Sendable, Equatable {
             counterAmount.press(key)
         } else {
             activeField = .amount
+            let before = amount
             amount.press(key)
             // One amount moves on both sides, and this key changed it. The received amount
-            // that is held out of sight is from before the key, and goes.
-            if showsOneAmount(in: snapshot) {
+            // that is held out of sight is from before the key, and goes. A key the keypad
+            // does not take changes nothing and drops nothing: the equals key with no
+            // operation to work out, under an imported transfer that was shown for a moment
+            // with another receiving account, made its 10 sent and 9 received into 10 and 10.
+            if amount != before, showsOneAmount(in: snapshot) {
                 counterAmount = Keypad()
                 oneAmountIsTyped = true
             }
@@ -699,6 +723,52 @@ public struct EntryForm: Sendable, Equatable {
             return error.errorDescription
         } catch {
             return error.localizedDescription
+        }
+    }
+}
+
+/// Why the entry sheet has no new entry to offer: the ledger has no account that takes one.
+///
+/// A new entry starts on an active account. With none, the form opened without an account
+/// and with an empty account menu, took an amount and a note, and then refused every Save
+/// with `That account no longer exists.` Every account is archived after the last one is
+/// archived, and after an import of a file without closing balances. The sheet says so in
+/// place of the picker and the form and points to where an account is added or restored. An
+/// entry that is already stored is not a new one: it stays open for editing on its archived
+/// account.
+public enum EntryObstacle: Sendable, Equatable {
+    /// The ledger has no accounts at all.
+    case noAccounts
+    /// Every account is archived, and an archived account takes no new entries.
+    case allArchived
+
+    /// What stands in the way of a new entry in `snapshot`, or nil while an account takes it.
+    public init?(newEntryIn snapshot: LedgerSnapshot) {
+        guard snapshot.activeAccounts.isEmpty else { return nil }
+        self = snapshot.accounts.isEmpty ? .noAccounts : .allArchived
+    }
+
+    /// What stands in the way of the entry a sheet holds: `form` is nil while its category
+    /// or account is still being picked. An entry that is stored already is held back by
+    /// nothing.
+    public init?(for form: EntryForm?, in snapshot: LedgerSnapshot) {
+        guard form?.isNew ?? true else { return nil }
+        self.init(newEntryIn: snapshot)
+    }
+
+    public var title: String {
+        switch self {
+        case .noAccounts: return "No accounts yet"
+        case .allArchived: return "Every account is archived"
+        }
+    }
+
+    public var message: String {
+        switch self {
+        case .noAccounts:
+            return "An entry is recorded on an account. Add one on the Accounts tab, then record the entry."
+        case .allArchived:
+            return "An archived account takes no new entries. Restore one on the Accounts tab or add a new account there, then record the entry."
         }
     }
 }

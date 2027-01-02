@@ -468,9 +468,13 @@ private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
             counterAccountID: wallets.spareDollars.id
         )
         even.press(.digit(5), in: before)
-        #expect(!even.hasStaleAmounts(in: split))
+        // The form showed no field for yen, so it is not saved as it stands. Nothing it
+        // holds is emptied, and it then asks for what arrives.
+        #expect(even.hasStaleAmounts(in: split))
+        #expect(throws: LedgerError.currencyChanged) { try even.draft(in: split) }
         dropped = even.dropStaleAmounts(in: split)
         #expect(!dropped)
+        #expect(!even.hasStaleAmounts(in: split))
         #expect(even.amount.value == Amount(5))
         #expect(throws: LedgerError.counterAmountRequired) { try even.draft(in: split) }
 
@@ -493,6 +497,70 @@ private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
         #expect(!refused.hasStaleAmounts(in: split))
         dropped = refused.dropStaleAmounts(in: split)
         #expect(!dropped)
+    }
+
+    /// 9 USD are sent to a yen account and nothing is entered as received, so Save refuses.
+    /// Another writer then makes the unused yen account a dollar one. Save reads the file
+    /// after a refusal and checks the form once more, and the same form was by then a whole
+    /// transfer of 9 USD that no screen had shown: the empty field did not count as an
+    /// amount in the earlier currency, and the transfer was booked at that tap.
+    @Test func emptyReceivedFieldDoesNotFollowItsAccountIntoAnotherCurrency() throws {
+        let wallets = Wallets()
+        var dropped: Bool
+        let before = wallets.snapshot
+        let after = wallets.snapshot(moving: wallets.spareYen.id, to: "USD")
+        var form = EntryForm(
+            kind: .transfer, snapshot: before, today: sample.today, accountID: wallets.dollars.id,
+            counterAccountID: wallets.spareYen.id
+        )
+        form.press(.digit(9), in: before)
+        #expect(form.needsCounterAmount(in: before))
+        #expect(form.counterAmount.isEmpty)
+        #expect(!form.hasStaleAmounts(in: before))
+        #expect(throws: LedgerError.counterAmountRequired) { try form.draft(in: before) }
+
+        // The form as it was at the tap, against the ledger as it is by now.
+        #expect(!form.needsCounterAmount(in: after))
+        #expect(form.hasStaleAmounts(in: after))
+        #expect(throws: LedgerError.currencyChanged) { try form.draft(in: after) }
+        #expect(form.problem(in: after) == LedgerError.currencyChanged.errorDescription)
+
+        // The screen empties the amounts after that refusal, as after one from the store,
+        // and the transfer is entered again as one amount in dollars.
+        var refused = form
+        refused.clearAmounts(in: after)
+        #expect(!refused.hasStaleAmounts(in: after))
+        #expect(throws: LedgerError.amountNotPositive) { try refused.draft(in: after) }
+        refused.press(.digit(9), in: after)
+        let again = try refused.draft(in: after)
+        #expect(again.counterAmount == nil)
+        #expect(try after.resolve(again).postings.map(\.amount.text) == ["-9", "9"])
+
+        // A form that was shown in the new currencies first is saved as it is shown: the
+        // sent dollars stay, nothing was emptied, and Save is then a second tap.
+        dropped = form.dropStaleAmounts(in: after)
+        #expect(!dropped)
+        #expect(form.amount.value == Amount(9))
+        #expect(!form.hasStaleAmounts(in: after))
+        #expect(try after.resolve(try form.draft(in: after)).postings.map(\.amount.text) == ["-9", "9"])
+
+        // The source's currency is looked at as before: a filled amount counts, and an
+        // empty one saves nothing whatever it is in.
+        let moved = wallets.snapshot(moving: wallets.dollars.id, to: "JPY")
+        var received = EntryForm(
+            kind: .transfer, snapshot: before, today: sample.today, accountID: wallets.dollars.id,
+            counterAccountID: wallets.spareYen.id
+        )
+        received.activeField = .counterAmount
+        received.press(.digit(7), in: before)
+        #expect(!received.hasStaleAmounts(in: moved))
+        #expect(throws: LedgerError.amountNotPositive) { try received.draft(in: moved) }
+
+        // No receiving account yet: there is no field whose currency could have changed.
+        let open = EntryForm(kind: .transfer, snapshot: before, today: sample.today, accountID: wallets.dollars.id)
+        #expect(open.counterAccountID == nil)
+        #expect(!open.hasStaleAmounts(in: after))
+        #expect(open.problem(in: after) == "Choose the receiving account.")
     }
 
     /// An adjustment's amount was never typed, so there is nothing to type again. It is
@@ -862,6 +930,176 @@ private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
         #expect(amounts(single) == ["7", "7"])
     }
 
+    /// An imported transfer sends 10 from the first jar and 9 arrive in the second. With the
+    /// third jar chosen to receive for a moment, the form shows one amount. The equals key
+    /// has no operation to work out there and changes nothing, and it still counted as a
+    /// key typed into that amount: the 9 held out of sight was dropped, the first choice
+    /// came back as 10 sent and 10 received, and Save stored that.
+    @Test func keyTheKeypadDoesNotTakeLeavesTheHeldAmount() throws {
+        let jars = Jars()
+        let snapshot = jars.snapshot
+        let stored = try #require(snapshot.entry(jars.splitTransferID))
+        func amounts(_ form: EntryForm) -> [String?] {
+            [form.amount.value?.text, form.counterAmount.value?.text]
+        }
+        /// The stored transfer with the third jar as the receiving one, showing one amount.
+        func detoured() -> EntryForm {
+            var form = EntryForm(editing: stored, in: snapshot)
+            form.choose(counterAccount: jars.third.id, in: snapshot)
+            #expect(!form.needsCounterAmount(in: snapshot))
+            #expect(form.amount.display == "10")
+            return form
+        }
+
+        var ignored = detoured()
+        let shown = ignored
+        ignored.press(.equals, in: snapshot)
+        #expect(ignored == shown)
+        ignored.choose(counterAccount: jars.second.id, in: snapshot)
+        #expect(amounts(ignored) == ["10", "9"])
+        #expect(try snapshot.resolve(try ignored.draft(in: snapshot), replacing: stored).postings == stored.postings)
+
+        // The same for the transfer turned around on the way, and for the equals key typed
+        // more than once.
+        var turned = detoured()
+        turned.press(.equals, in: snapshot)
+        turned.press(.equals, in: snapshot)
+        turned.choose(account: jars.third.id, in: snapshot)
+        turned.choose(account: jars.second.id, in: snapshot)
+        #expect(turned.accountID == jars.second.id)
+        #expect(turned.counterAccountID == jars.first.id)
+        #expect(amounts(turned) == ["9", "10"])
+
+        // An emptied amount takes no backspace, and no operation or equals key either.
+        var emptied = detoured()
+        emptied.press(.clear, in: snapshot)
+        let empty = emptied
+        for key in [Keypad.Key.backspace, .clear, .equals, .operation(.add)] {
+            emptied.press(key, in: snapshot)
+            #expect(emptied == empty)
+        }
+
+        // A key the keypad takes is an edit of the one amount, as before: a digit, an
+        // operation, and the equals key that works one out.
+        var digit = detoured()
+        digit.press(.digit(7), in: snapshot)
+        digit.choose(counterAccount: jars.second.id, in: snapshot)
+        #expect(amounts(digit) == ["7", "7"])
+        var chain = detoured()
+        for key in [Keypad.Key.operation(.add), .digit(5), .equals] {
+            chain.press(key, in: snapshot)
+        }
+        chain.choose(counterAccount: jars.second.id, in: snapshot)
+        #expect(amounts(chain) == ["15", "15"])
+    }
+
+    /// An imported transfer sends 10 from the first jar and 9 arrive in the second. The 9 is
+    /// erased, and the transfer is turned around by way of the third jar. The second jar
+    /// then read 10 sent and the first was asked what it receives: the 10 had stayed on the
+    /// sending side, because only a held amount with digits was moved to its account.
+    /// Turned around in one step, the second jar is asked what it sends and the first
+    /// receives its 10.
+    @Test func erasedAmountStaysWithItsAccountByWayOfAThirdOne() throws {
+        let jars = Jars()
+        let snapshot = jars.snapshot
+        let stored = try #require(snapshot.entry(jars.splitTransferID))
+        func amounts(_ form: EntryForm) -> [String?] {
+            [form.amount.value?.text, form.counterAmount.value?.text]
+        }
+        /// The stored transfer with what the second jar receives erased.
+        func erased() -> EntryForm {
+            var form = EntryForm(editing: stored, in: snapshot)
+            form.activeField = .counterAmount
+            form.press(.clear, in: snapshot)
+            #expect(amounts(form) == ["10", nil])
+            return form
+        }
+        /// The second jar sends, with nothing entered for it, and the first receives its 10.
+        func expectReversed(_ form: EntryForm, _ route: Comment) throws {
+            #expect(form.accountID == jars.second.id, route)
+            #expect(form.counterAccountID == jars.first.id, route)
+            #expect(form.needsCounterAmount(in: snapshot), route)
+            #expect(amounts(form) == [nil, "10"], route)
+            #expect(throws: LedgerError.amountNotPositive, route) { try form.draft(in: snapshot) }
+            // With the 9 entered for the second jar again, it is the stored transfer
+            // turned around.
+            var entered = form
+            entered.activeField = .amount
+            entered.press(.digit(9), in: snapshot)
+            let postings = try snapshot.resolve(try entered.draft(in: snapshot), replacing: stored).postings
+            #expect(postings == [
+                Posting(accountID: jars.second.id, amount: amount("-9")),
+                Posting(accountID: jars.first.id, amount: amount("10")),
+            ], route)
+        }
+
+        var direct = erased()
+        direct.choose(account: jars.second.id, in: snapshot)
+        try expectReversed(direct, "in one step")
+
+        var around = erased()
+        around.choose(account: jars.third.id, in: snapshot)
+        #expect(!around.needsCounterAmount(in: snapshot))
+        #expect(around.amount.value?.text == "10")
+        around.choose(account: jars.second.id, in: snapshot)
+        around.choose(counterAccount: jars.first.id, in: snapshot)
+        try expectReversed(around, "the third jar as the source, then the second, then the first to receive")
+        // Turned around once more, the first jar sends its 10 and the second is asked again.
+        around.swapAccounts(in: snapshot)
+        #expect(amounts(around) == ["10", nil])
+        #expect(throws: LedgerError.counterAmountRequired) { try around.draft(in: snapshot) }
+
+        var across = erased()
+        across.choose(counterAccount: jars.third.id, in: snapshot)
+        across.swapAccounts(in: snapshot)
+        across.choose(account: jars.second.id, in: snapshot)
+        try expectReversed(across, "the third jar to receive, turned around there, then the second as the source")
+
+        var twice = erased()
+        twice.choose(account: jars.third.id, in: snapshot)
+        twice.choose(counterAccount: jars.first.id, in: snapshot)
+        twice.choose(account: jars.second.id, in: snapshot)
+        try expectReversed(twice, "the third jar on each side in turn")
+
+        var picked = erased()
+        picked.choose(counterAccount: jars.first.id, in: snapshot)
+        try expectReversed(picked, "the first jar picked to receive")
+
+        // Sent from the third jar and then from the first again, nothing was turned around.
+        var back = erased()
+        back.choose(account: jars.third.id, in: snapshot)
+        back.choose(account: jars.first.id, in: snapshot)
+        #expect(amounts(back) == ["10", nil])
+        #expect(throws: LedgerError.counterAmountRequired) { try back.draft(in: snapshot) }
+
+        // The amount that is sent, erased: the first jar is asked for it either way round.
+        var unsent = EntryForm(editing: stored, in: snapshot)
+        unsent.press(.clear, in: snapshot)
+        #expect(amounts(unsent) == [nil, "9"])
+        unsent.choose(account: jars.third.id, in: snapshot)
+        unsent.choose(account: jars.second.id, in: snapshot)
+        unsent.choose(counterAccount: jars.first.id, in: snapshot)
+        #expect(unsent.accountID == jars.second.id)
+        #expect(amounts(unsent) == ["9", nil])
+
+        // A key typed into the one amount enters it for both jars, as before, also where
+        // the second field had been erased first.
+        var single = erased()
+        single.choose(account: jars.third.id, in: snapshot)
+        single.press(.clear, in: snapshot)
+        single.press(.digit(7), in: snapshot)
+        single.choose(account: jars.second.id, in: snapshot)
+        single.choose(counterAccount: jars.first.id, in: snapshot)
+        #expect(amounts(single) == ["7", "7"])
+        // The one amount erased there leaves both to be entered.
+        var cleared = erased()
+        cleared.choose(account: jars.third.id, in: snapshot)
+        cleared.press(.clear, in: snapshot)
+        cleared.choose(account: jars.second.id, in: snapshot)
+        cleared.choose(counterAccount: jars.first.id, in: snapshot)
+        #expect(amounts(cleared) == [nil, nil])
+    }
+
     /// An imported transfer sends 10 USD and 9 USD arrive. Its receiving account was changed
     /// to a euro account, then to a third dollar account, then back, with no key typed. The
     /// euro account emptied the 9, and on the way back the second field took the 10 that
@@ -1001,6 +1239,50 @@ private func typed(_ keys: String, into start: Keypad = Keypad()) -> Keypad {
         #expect(EntryForm.transferDestinations(in: single, from: nil).isEmpty)
         #expect(EntryForm.transferDestinations(in: single, from: sample.envelope.id).isEmpty)
         #expect(EntryForm.transferDestinations(in: single, from: sample.closed.id).map(\.id) == [sample.envelope.id])
+    }
+
+    /// With every account archived, as after an import of a file without closing balances,
+    /// a category tile opened a new entry without an account and with an empty account menu.
+    /// It took an amount and a note, and every Save said that the account no longer exists.
+    @Test func newEntryNeedsAnActiveAccount() throws {
+        let wallets = Wallets()
+        let full = wallets.snapshot
+        func ledger(_ accounts: [Account]) -> LedgerSnapshot {
+            LedgerSnapshot(
+                ledgerID: full.ledgerID, reportingCurrency: "USD", accounts: accounts, categories: full.categories,
+                entries: full.entries.filter { entry in entry.postings.allSatisfy { posting in accounts.contains { $0.id == posting.accountID } } },
+                rates: full.rates
+            )
+        }
+        let archived = ledger([wallets.closed])
+        let empty = ledger([])
+
+        // What went wrong: the form has no account, and nothing on it can supply one.
+        var stranded = EntryForm(kind: .expense, snapshot: archived, today: sample.today, categoryID: wallets.food.id)
+        stranded.press(.digit(5), in: archived)
+        #expect(stranded.accountID == nil)
+        #expect(AccountChoice.active(in: archived).isEmpty)
+        #expect(stranded.problem(in: archived) == "That account no longer exists.")
+
+        // So the sheet offers no new entry there, picked or started on a form, and says why.
+        #expect(EntryObstacle(newEntryIn: full) == nil)
+        #expect(EntryObstacle(newEntryIn: archived) == .allArchived)
+        #expect(EntryObstacle(newEntryIn: empty) == .noAccounts)
+        #expect(EntryObstacle(for: nil, in: archived) == .allArchived)
+        #expect(EntryObstacle(for: stranded, in: archived) == .allArchived)
+        #expect(EntryObstacle(for: nil, in: empty) == .noAccounts)
+        #expect(EntryObstacle(for: nil, in: full) == nil)
+        #expect(EntryObstacle(for: stranded, in: full) == nil)
+        #expect(EntryObstacle.allArchived.title == "Every account is archived")
+        #expect(EntryObstacle.allArchived.message.contains("Restore one on the Accounts tab"))
+        #expect(EntryObstacle.noAccounts.message.contains("Add one on the Accounts tab"))
+
+        // An entry that is already on the archived account stays open, and saves.
+        let stored = try #require(archived.entry(wallets.archivedExpenseID))
+        var editing = EntryForm(editing: stored, in: archived)
+        #expect(EntryObstacle(for: editing, in: archived) == nil)
+        editing.note = "kept"
+        #expect(try archived.resolve(try editing.draft(in: archived), replacing: stored).note == "kept")
     }
 
     @Test func archivedAccountIsNotPreselected() {

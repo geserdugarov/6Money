@@ -224,8 +224,9 @@ public struct LegacyExport: Sendable {
         guard let balance = Amount(text: record[1]), balance.isWithinInputBounds else {
             throw invalid("balance", record[1])
         }
-        let currency = record[2].uppercased()
-        guard CurrencyCode.isValid(currency) else { throw invalid("currency", record[2]) }
+        // Read as a transaction's currency field is, so a balance and the rows of its account
+        // cannot name two currencies with one text.
+        guard let currency = CurrencyCode.legacyCSV(record[2]) else { throw invalid("currency", record[2]) }
         return Closing(ordinal: ordinal, name: record[0], balance: balance, currency: currency)
     }
 }
